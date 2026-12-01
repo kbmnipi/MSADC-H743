@@ -118,7 +118,7 @@
 
 ## 5. Тулчейн и команды сборки
 
-* **Quartus Prime 18.1 Standard:** `quartus_sh`, `quartus_map`, `quartus_fit`, `quartus_sta`, `quartus_asm`, `jtagconfig`, `quartus_pgm` (путь `C:\intelFPGA\18.1\quartus\bin64`). Перед Этапом 2 проверить клон `USB Blaster` (`jtagconfig` + загрузка `.sof` + `Signal Tap`).
+* **Quartus Prime 18.1 Standard:** `quartus_sh`, `quartus_map`, `quartus_fit`, `quartus_sta`, `quartus_asm`, `jtagconfig`, `quartus_pgm` (путь `C:\intelFPGA\18.1\quartus\bin64`). **`USB Blaster [USB-0]` проверен на `EP4CE6E22` (JTAG ID `020F10DD`): загрузка `msadc_fpga.sof` в SRAM и программирование `EPCS4` (`msadc_fpga.jic`) — успешно.** Напоминание (прошивка): `quartus_pgm -c "USB-Blaster [USB-0]" -m jtag -o "p;<файл>"`; для `EPCS4` сначала загрузить SFL-загрузчик Quartus (`sfl_enhanced_01_020f10dd.sof` из `common\devinfo\programmer`), затем `.jic` (иначе `Error 209062 Flash Loader IP not loaded`); сборка `.jic`: `quartus_cpf -c -d EPCS4 -s EP4CE6 <sof> <jic>`.
 
 * **ModelSim-Altera 10.5b:** при `` `default_nettype none `` и `input logic` компилировать с флагом `vlog -sv -svinputport=var`.
 

@@ -4,8 +4,11 @@
 
 - **Аналоговая плата:** физически доработана и готова (канон — `docs/08_ANALOG_BOARD_MAP.md`).
 - **Документация:** сведена к единому канону (`AGENTS.md`, `HARDWARE_CONNECTIONS.md`, `01`–`04`, `08`).
-- **ПЛИС (`fpga/src/*.sv`):** 6 базовых модулей SystemVerilog написаны и проходят синтез в Quartus 18.1 (`329 LE`, `174 FF`). Требуются: вывод `CONT_OUT`, синхронизация `pll_locked`, генерация `pll_system`, `.qsf` и `.sdc`.
+- **Этап 1 (ПЛИС) — ЗАВЕРШЁН (Шаги 1.1–1.3):** RTL с `CONT_OUT` и `pll_lock_in = lock_sync_q[1]`; проект Quartus `fpga/msadc_fpga` (`.qpf/.qsf/.sdc`), пины зафиксированы (`CLK_50M = PIN_25`, сигналы AFE/SPI — гребёнка `P4`); `pll_system` (ALTPLL 50→100 МГц) подключён, тайминг на `100 МГц` закрыт (`+1.359 нс`, `Fmax 115.73 МГц`); ресурсы `341 LE / 175 FF / 1 PLL`.
+- **Прошивка/отладчик:** `USB Blaster [USB-0]` проверен на `EP4CE6E22` (JTAG ID `020F10DD`): загрузка `.sof` в SRAM и программирование `EPCS4` (`msadc_fpga.jic` через SFL-загрузчик) — успешно; цепочка JTAG стабильна.
 - **MCU (`src/`):** код прошивки ещё не написан; среда — PlatformIO (`weact_mini_h743vitx`, `stm32cube`).
+
+> **СЛЕДУЮЩИЙ АКТИВНЫЙ ШАГ: Шаг 2.1 — Линкер и каркас сборки MCU** (собственный `.ld` по `RM0433` + подключение в `platformio.ini`).
 
 ---
 
@@ -13,19 +16,19 @@
 
 > **Правило выполнения:** двигаться по одному шагу за раз с проверкой результата (симуляция / синтез / сборка). Задачи субагенту ставить **строго по одной и последовательно**.
 
-### Этап 1 — Завершение ПЛИС и проекта Quartus
+### Этап 1 — Завершение ПЛИС и проекта Quartus (ВЫПОЛНЕН)
 
-- **Шаг 1.1 — Правки RTL (`top.sv`, `fors_generator.sv`):**
+- **Шаг 1.1 — Правки RTL (`top.sv`, `fors_generator.sv`) — ВЫПОЛНЕНО:**
   1. Добавить выходной порт `CONT_OUT` в `top.sv` (`assign CONT_OUT = comp_s;`).
   2. Подключить `.pll_lock_in (lock_sync_q[1])` в `u_spi` (`top.sv`).
   3. Поправить устаревшие комментарии `-> ADG419 CONT+` у `FORS_OUT` на `-> DA17 FORS`.
   4. Проверить компиляцию в ModelSim (`vlog -sv -svinputport=var`) и синтез в Quartus (`quartus_map` / `quartus_fit`).
 
-- **Шаг 1.2 — Проект Quartus и пины (`.qpf`, `.qsf`, `.sdc`):**
+- **Шаг 1.2 — Проект Quartus и пины (`.qpf`, `.qsf`, `.sdc`) — ВЫПОЛНЕНО:**
   1. Назначить физические пины платы `EP4CE6E22C8N` (`CLK_50M = PIN_24/25`, `RST_N = PIN_88`, остальные IO — на свободных гребёнках `P2/P3/P4`) и обновить `docs/HARDWARE_CONNECTIONS.md` и `docs/03_FPGA_ARCHITECTURE.md`.
   2. Создать проект Quartus (`.qpf`, `.qsf`, top-level `top`) и `.sdc` (`derive_clocks`, `set_false_path` на асинхронные входы и цепочки сброса).
 
-- **Шаг 1.3 — Генерация `pll_system` (`50 → 100 МГц`):**
+- **Шаг 1.3 — Генерация `pll_system` (`50 → 100 МГц`) — ВЫПОЛНЕНО** (MegaWizard ALTPLL, подключение в `top.sv`, SDC `derive_pll_clocks`, тайминг на `100 МГц` закрыт; прошивка `EPCS4` через JTAG — успешна):
   1. Сгенерировать `pll_system` через Quartus MegaWizard (вход `50 МГц`, выход `100 МГц`, сигнал `locked`).
   2. Удалить две строки-заглушки в `top.sv` и подключить `pll_system`.
   3. Проверить `quartus_sta` (тайминг при `10 нс`) и `Signal Tap`: `FORS = 800 Гц` (`125 000` тактов), `RDY = 5.12 мкс` (`512` тактов), `CONT_OUT` и `DIAG/EDGES`.
