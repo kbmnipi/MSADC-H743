@@ -11,7 +11,7 @@
 module fors_generator (
     input  logic clk,        // 100 MHz
     input  logic rst_n,      // synchronous, active-low
-    output logic fors_out,   // 800 Hz square -> ADG419 CONT+
+    output logic fors_out,   // 800 Hz square -> DA17 FORS
     output logic tick_start  // 1-cycle pulse, same cycle as FORS rising edge
 );
 

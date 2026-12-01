@@ -23,7 +23,8 @@ module top (
 
     // ---- Analog front end (AFE) ----
     input  logic COMP_IN,     // AD8561ANZ comparator output (async, single-ended)
-    output logic FORS_OUT,    // 800 Hz square, 3.3 V CMOS -> ADG419 CONT+
+    output logic FORS_OUT,    // 800 Hz square, 3.3 V CMOS -> DA17 FORS (X1.1:29)
+    output logic CONT_OUT,    // 3.3 V CMOS -> DA18 CONT (X1.1:30), synced COMP
 
     // ---- STM32H743 link (docs/HARDWARE_CONNECTIONS.md §1) ----
     output logic RDY,         // -> PA1 / EXTI1 : 512-tick (5.12 us) stretched pulse
@@ -132,7 +133,7 @@ module top (
         .miso          (SPI_MISO),
         .shadow_in     (shadow_val),
         .pending_in    (pending_val),
-        .pll_lock_in   (pll_locked),
+        .pll_lock_in   (lock_sync_q[1]),
         .sat_fault_in  (sat_fault_val),
         .diag_edges_in (diag_edges),
         .clr_pending   (clr_pending_pulse)
@@ -141,8 +142,9 @@ module top (
     // ========================================================================
     // 5. Output pads
     // ========================================================================
-    assign FORS_OUT = fors_w;
-    assign RDY      = rdy_val;
+    assign FORS_OUT  = fors_w;
+    assign CONT_OUT  = comp_s;
+    assign RDY       = rdy_val;
 
 endmodule
 
