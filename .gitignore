@@ -1,0 +1,25 @@
+# PlatformIO
+.pio/
+.vscode/
+
+# Входящие даташиты, схемы, RM0433 (только локально)
+_inbox/
+
+# Логи
+*.log
+
+# Артефакты Quartus Prime
+fpga/db/
+fpga/incremental_db/
+fpga/output_files/
+fpga/simulation/
+*.rpt
+*.sof
+*.pof
+*.jic
+*.qws
+
+# Артефакты ModelSim
+work/
+vsim.wlf
+transcript

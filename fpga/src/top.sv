@@ -1,0 +1,149 @@
+// fpga/src/top.sv
+// ============================================================================
+// fpga_top — Mark-Space (US4340883) dual-slope ADC frontend
+// Device: Altera Cyclone IV EP4CE6E22C8/C10 (6,272 LE, 1 PLL block)
+// Quartus top-level entity: "top"
+//
+// Module status: [x] fors_generator  [x] comp_sync  [x] updown_counter
+//                [x] shadow_rdy      [x] spi_slave  [ ] pll_system (STUB below)
+//
+// Alignment rule (Doc 03 §2.1): `tick_start` is the SINGLE anchor shared by the
+// FORS rising edge, the counter clear, the shadow capture and RDY arming. All
+// five modules are clocked by the same net `clk_100m`, so inter-module skew is
+// 0 cycles and routing skew << 10 ns (T_s = 10 ns @ 100 MHz). Do NOT insert
+// registers, inverters or retiming logic on any of these nets.
+// ============================================================================
+
+`default_nettype none
+
+module top (
+    // ---- Board ----
+    input  logic CLK_50M,     // 50 MHz crystal on the CPLD board
+    input  logic RST_N,       // user reset button, active LOW (async input)
+
+    // ---- Analog front end (AFE) ----
+    input  logic COMP_IN,     // AD8561ANZ comparator output (async, single-ended)
+    output logic FORS_OUT,    // 800 Hz square, 3.3 V CMOS -> ADG419 CONT+
+
+    // ---- STM32H743 link (docs/HARDWARE_CONNECTIONS.md §1) ----
+    output logic RDY,         // -> PA1 / EXTI1 : 512-tick (5.12 us) stretched pulse
+    input  logic SPI_SCK,     // <- PA5 (AF5, SPI1), MCU master, Mode 0, <= 8 MHz
+    input  logic SPI_MOSI,    // <- PA7 (AF5, SPI1): addr[7:5] + CONTROL payload
+    input  logic SPI_CSN,     // <- PA4 (GPIO, soft NSS), active LOW
+    output logic SPI_MISO     // -> PA6 (AF5, SPI1)
+);
+
+    // ========================================================================
+    // 1. Clock — STUB until pll_system.sv (MegaWizard wrapper) exists.
+    //    When the PLL lands, replace ONLY these two assigns.
+    // ========================================================================
+    wire clk_100m;
+    assign clk_100m   = CLK_50M;    // TODO: drive from pll_system .pllclock
+
+    wire pll_locked;
+    assign pll_locked = 1'b1;       // TODO: drive from pll_system .locked
+
+    // ========================================================================
+    // 2. Reset — async assert / synchronous release (2-FF), qualified by PLL
+    //    lock and a short start-up stretch.
+    // ========================================================================
+    localparam logic [4:0] BOOT_LAST = 5'd15;   // 16 clk: 160 ns @100 MHz
+    
+    logic [1:0] rst_sync_q  = 2'b00;  // FF[0] may go metastable; only FF[1] used
+    logic [1:0] lock_sync_q = 2'b00;  // pll .locked is async to the core clock
+    logic [4:0] boot_cnt_q  = 5'd0;
+
+    always @(posedge clk_100m) begin
+        rst_sync_q  <= {rst_sync_q[0],  RST_N};
+        lock_sync_q <= {lock_sync_q[0], pll_locked};
+        if (boot_cnt_q != BOOT_LAST) boot_cnt_q <= boot_cnt_q + 5'd1;
+    end
+
+    wire sys_rst_n = rst_sync_q[1] & lock_sync_q[1] & (boot_cnt_q == BOOT_LAST);
+
+    // ========================================================================
+    // 3. Inter-module nets
+    // ========================================================================
+    wire        fors_w;
+    wire        tick_start;
+
+    wire        comp_s;
+    wire [15:0] diag_edges;
+
+    wire [31:0] live_val;
+    wire [31:0] cnt_shadow;
+    wire        sat_fault_val;
+
+    wire [31:0] shadow_val;
+    wire        pending_val;
+    wire        clr_pending_pulse;
+    wire        rdy_val;
+
+    // ========================================================================
+    // 4. Modules — all five share clk_100m and sys_rst_n
+    // ========================================================================
+
+    fors_generator u_fors (
+        .clk        (clk_100m),
+        .rst_n      (sys_rst_n),
+        .fors_out   (fors_w),
+        .tick_start (tick_start)
+    );
+
+    comp_sync u_comp (
+        .clk        (clk_100m),
+        .rst_n      (sys_rst_n),
+        .comp_in    (COMP_IN),
+        .tick_start (tick_start),
+        .comp_s     (comp_s),
+        .diag_edges (diag_edges)
+    );
+
+    // NOTE: .shadow(cnt_shadow) is connected for Signal Tap only. shadow_rdy
+    // latches `live` because updown_counter latches `shadow` on the SAME edge,
+    // meaning at capture time its shadow still holds the PREVIOUS period.
+    updown_counter u_cnt (
+        .clk        (clk_100m),
+        .rst_n      (sys_rst_n),
+        .comp_s     (comp_s),
+        .tick_start (tick_start),
+        .shadow     (cnt_shadow),
+        .live       (live_val),
+        .sat_fault  (sat_fault_val)
+    );
+
+    shadow_rdy u_shadow (
+        .clk        (clk_100m),
+        .rst_n      (sys_rst_n),
+        .tick_start (tick_start),
+        .shadow_in  (live_val),
+        .clr_pending(clr_pending_pulse),
+        .shadow     (shadow_val),
+        .pending    (pending_val),
+        .rdy        (rdy_val)
+    );
+
+    spi_slave u_spi (
+        .clk           (clk_100m),
+        .rst_n         (sys_rst_n),
+        .sck           (SPI_SCK),
+        .mosi          (SPI_MOSI),
+        .csn           (SPI_CSN),
+        .miso          (SPI_MISO),
+        .shadow_in     (shadow_val),
+        .pending_in    (pending_val),
+        .pll_lock_in   (pll_locked),
+        .sat_fault_in  (sat_fault_val),
+        .diag_edges_in (diag_edges),
+        .clr_pending   (clr_pending_pulse)
+    );
+
+    // ========================================================================
+    // 5. Output pads
+    // ========================================================================
+    assign FORS_OUT = fors_w;
+    assign RDY      = rdy_val;
+
+endmodule
+
+`default_nettype wire
