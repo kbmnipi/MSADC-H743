@@ -13,7 +13,7 @@
 | `clk_100m` | **100 МГц** (`T_s = 10 нс`) | `pll_system` (50 → 100 МГц, MegaWizard) | Единый такт для всех 5 рабочих модулей |
 | Асинхронные входы | — | `COMP_IN`, `SPI_SCK/MOSI/CSN`, `RST_N`, `pll_locked` | Заходят через 2-FF синхронизаторы |
 
-**Статус PLL:** пока `pll_system` не сгенерирован, в `top.sv` стоит заглушка (`clk_100m = CLK_50M`, `pll_locked = 1'b1`). Ядро при этом работает на **`50 МГц`** (`T_s = 20 нс`, `FORS = 400 Гц / 2.5 мс`, `RDY = 10.24 мкс`, `SCK ≤ 6 МГц`), причём **`T_ticks = 125 000` не меняется**. После генерации `pll_system` через Quartus MegaWizard обе заглушки заменяются экземпляром `pll_system` (`.refclk(CLK_50M)`, `.rst(~RST_N)`, `.pllclock(clk_100m)`, `.locked(pll_locked)`).
+**Статус PLL (Шаг 1.3, выполнено):** `pll_system` сгенерирован MegaWizard ALTPLL (`fpga/src/pll_system.v` + `.qip/.ppf/_bb.v`) и подключён в `top.sv`: `pll_system u_pll (.areset (~RST_N), .inclk0 (CLK_50M), .c0 (clk_100m), .locked (pll_locked));` (реальные порты ALTPLL: `inclk0` — вход 50 МГц, `c0` — выход 100 МГц, `locked`, `areset` — активенHIGH). **`areset` запрещается брать из `sys_rst_n`** (получается самоблок: PLL без lock гасит `sys_rst_n`, а тот удерживает `areset`) — источник `areset` только кнопка `~RST_N`. Ядро работает на **100 МГц** (`T_s = 10 нс`, `FORS = 800 Гц / 1.25 мс`, `RDY = 5.12 мкс`, `SCK ≤ 8 МГц`).
 
 Сброс `sys_rst_n` формируется синхронно из 2-FF синхронизированных `RST_N` (`PIN_88`, Active LOW), `lock_sync_q[1]` и стартового счётчика (`16` тактов).
 
@@ -23,7 +23,7 @@
 
 ```text
 top (fpga/src/top.sv)
-├── pll_system      (50 -> 100 МГц, MegaWizard — TODO)
+├── pll_system      (50 -> 100 МГц, MegaWizard ALTPLL — подключён в top.sv)
 ├── fors_generator  (17-бит счётчик 0..124 999, 50% меандр, якорь tick_start)
 ├── comp_sync       (2-FF синхронизатор COMP_IN -> comp_s + 16-бит DIAG K)
 ├── updown_counter  (32-бит Up/Down счётчик, latch+clear по tick_start, sat_fault)
@@ -93,12 +93,12 @@ top (fpga/src/top.sv)
 ## 5. Ресурсы, ограничения `.sdc` и порты ПЛИС
 
 **Фактический результат сборки (Quartus Prime 18.1 Standard, `EP4CE6E22C8`, проект `fpga/msadc_fpga`):**
-- Логические элементы: **`342 / 6 272 LE (5 %)`**
-- Регистры: **`174 / 6 272 FF (3 %)`** (регистр `updown_counter.shadow` в `top.sv` оставлен только для `Signal Tap` и удаляется синтезом при его отсутствии)
-- Память / PLL: **`0 M9K`**, **`0 / 2 PLL`** (`1 PLL` резервируется под `pll_system`).
-- Критических предупреждений фиттера: **0**; стандарт IO: **`3.3-V LVTTL`**; тайминг `quartus_sta` (заглушка `50 МГц`, период `20 нс`) сходится: худший `setup slack = +5.914 нс`, `Fmax = 70.99 МГц`, `TNS = 0`.
+- Логические элементы: **`341 / 6 272 LE (5 %)`**
+- Регистры: **`175 / 6 272 FF (3 %)`** (регистр `updown_counter.shadow` в `top.sv` оставлен только для `Signal Tap` и удаляется синтезом при его отсутствии)
+- Память / PLL: **`0 M9K`**, **`1 / 2 PLL`** (`pll_system` занят, `1 PLL` в резерве).
+- Критических предупреждений: **0**; стандарт IO: **`3.3-V LVTTL`**; тайминг `quartus_sta` на **`100 МГц`** (c0) сходится чисто: худший `setup slack = +1.359 нс` (slow 85 °C), `Fmax = 115.73 МГц`, `hold = +0.453 нс`, `TNS = 0`.
 
-**Ограничения `.sdc` (`fpga/msadc_fpga.sdc`):** сейчас `create_clock` на `CLK_50M` с периодом **`20.0 нс`** (заглушка) + `derive_clock_uncertainty`; `set_input_delay` / `set_output_delay` на `COMP_IN` и шинах `SPI`; `set_false_path` на асинхронные входы (`RST_N`, `COMP_IN`, `SPI_SCK/MOSI/CSN`) и цепочки синхронизации сброса/`pll_locked`. **На Шаге 1.3 период меняется на `10.0 нс`** (после `pll_system`).
+**Ограничения `.sdc` (`fpga/msadc_fpga.sdc`):** `create_clock` на физическом входе `CLK_50M` с периодом **`20.0 нс`** (кварц 50 МГц) + `derive_pll_clocks` (автоматически создаёт и constraintит доменный `clk[0]` = **`10.0 нс` / 100 МГц**) + `derive_clock_uncertainty`; `set_false_path` на асинхронные входы (`RST_N` — в 2-FF и на `areset` PLL, `COMP_IN`, `SPI_SCK/MOSI/CSN` — в 2-FF `spi_slave`).
 
 | Порт `top.sv` | Направление | Пин ПЛИС (`EP4CE6E22C8N`) | Гребёнка | Связь |
 |---|---|---|---|---|

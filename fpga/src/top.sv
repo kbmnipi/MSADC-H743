@@ -5,7 +5,7 @@
 // Quartus top-level entity: "top"
 //
 // Module status: [x] fors_generator  [x] comp_sync  [x] updown_counter
-//                [x] shadow_rdy      [x] spi_slave  [ ] pll_system (STUB below)
+//                [x] shadow_rdy      [x] spi_slave  [x] pll_system (ALTPLL)
 //
 // Alignment rule (Doc 03 §2.1): `tick_start` is the SINGLE anchor shared by the
 // FORS rising edge, the counter clear, the shadow capture and RDY arming. All
@@ -35,14 +35,22 @@ module top (
 );
 
     // ========================================================================
-    // 1. Clock — STUB until pll_system.sv (MegaWizard wrapper) exists.
-    //    When the PLL lands, replace ONLY these two assigns.
+    // 1. Clock — pll_system (ALTPLL, MegaWizard 18.1, fpga/src/pll_system.v):
+    //    inclk0 = CLK_50M (50 MHz, PIN_25) -> c0 = clk_100m (100 MHz), locked.
+    //    areset is ACTIVE HIGH and must NOT be driven from sys_rst_n: the PLL
+    //    would latch itself off (unlocked -> sys_rst_n low -> areset held).
+    //    The button (~RST_N) is the only areset source; lock deassert is
+    //    caught by lock_sync_q below and resets the core.
     // ========================================================================
     wire clk_100m;
-    assign clk_100m   = CLK_50M;    // TODO: drive from pll_system .pllclock
-
     wire pll_locked;
-    assign pll_locked = 1'b1;       // TODO: drive from pll_system .locked
+
+    pll_system u_pll (
+        .areset (~RST_N),
+        .inclk0 (CLK_50M),
+        .c0     (clk_100m),
+        .locked (pll_locked)
+    );
 
     // ========================================================================
     // 2. Reset — async assert / synchronous release (2-FF), qualified by PLL

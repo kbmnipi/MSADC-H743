@@ -13,7 +13,7 @@ set_global_assignment -name FAMILY "Cyclone IV E"
 set_global_assignment -name DEVICE EP4CE6E22C8
 set_global_assignment -name TOP_LEVEL_ENTITY top
 set_global_assignment -name ORIGINAL_QUARTUS_VERSION 18.1
-set_global_assignment -name LAST_QUARTUS_VERSION "18.1 Standard Edition"
+set_global_assignment -name LAST_QUARTUS_VERSION "18.1.0 Standard Edition"
 set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
 set_global_assignment -name MIN_CORE_JUNCTION_TEMP 0
 set_global_assignment -name MAX_CORE_JUNCTION_TEMP 85
@@ -63,3 +63,5 @@ set_location_assignment PIN_126 -to SPI_MISO    # P4 -> MCU PA6 (AF5)
 # supported at that location (Quartus 18.1).
 set_global_assignment -name WEAK_PULL_UP_RESISTOR ON -to SPI_CSN
 set_global_assignment -name WEAK_PULL_UP_RESISTOR ON -to SPI_MOSI
+
+set_global_assignment -name QIP_FILE src/pll_system.qip
