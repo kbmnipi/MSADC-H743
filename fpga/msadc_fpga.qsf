@@ -1,0 +1,65 @@
+# ============================================================================
+# msadc_fpga.qsf — MSADC-H743, Altera Cyclone IV EP4CE6E22C8N (FBGA144, C8)
+# Top-level: "top" (fpga/src/top.sv). Device revision: Step 1.2.
+#
+# Pinout source: _inbox/EP4CE6E22/Sch/EP4CE6E22C8N.pdf + Examples (spi_flash_read).
+# All user signals are taken from header P4 (bank 7/8 side); occupied on-board:
+#   50M clk PIN_24/25, 27M clk PIN_90/91, CH340C PIN_10/23, LEDs PIN_1/2/3/7/11,
+#   keys PIN_73/80/88/89/114, W25Q128 PIN_74/75/84/87, JTAG PIN_15/16/18/20,
+#   config pins PIN_9/14/21/30..34/92/94/96/97 (EPCS4 AS + JTAG, do not touch).
+# ============================================================================
+
+set_global_assignment -name FAMILY "Cyclone IV E"
+set_global_assignment -name DEVICE EP4CE6E22C8
+set_global_assignment -name TOP_LEVEL_ENTITY top
+set_global_assignment -name ORIGINAL_QUARTUS_VERSION 18.1
+set_global_assignment -name LAST_QUARTUS_VERSION "18.1 Standard Edition"
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_global_assignment -name MIN_CORE_JUNCTION_TEMP 0
+set_global_assignment -name MAX_CORE_JUNCTION_TEMP 85
+set_global_assignment -name NOMINAL_CORE_SUPPLY_VOLTAGE 1.2V
+set_global_assignment -name ERROR_CHECK_FREQUENCY_DIVISOR 1
+
+# Board: all banks VCCIO1..8 = 3.3 V (docs/03_FPGA_ARCHITECTURE.md).
+set_global_assignment -name STRATIX_DEVICE_IO_STANDARD "3.3-V LVTTL"
+
+# NOTE (Step 1.2): EP4CE6E22C8 has only 92 user IO in the 144-ball FBGA.
+# NOT available as IO (from Quartus device .pin table): PIN_5 (VCCINT),
+# PIN_22/19/4/27 (GND), PIN_21 (nCE/nCSO), PIN_14 (nCONFIG), PIN_9 (nSTATUS),
+# PIN_15/16/18/20 (JTAG TDI/TCK/TMS/TDO), PIN_92/94/96/97 (CONF_DONE/MSEL).
+# The 50M crystal straddles PIN_24/25 (vendor table "50M: 24/25"); the
+# dedicated CLK1-capable side PIN_25 is used (spi_flash_read example agrees).
+# All 8 user signals go to header P4 (bank 7/8 side, PIN_120..143 block),
+# verified against the schematic P4 net list:
+#   143,142,141,138,137,136,135,133,132,129,128,127,126,125,121,120
+
+# ---- Sources ----------------------------------------------------------------
+set_global_assignment -name SYSTEMVERILOG_FILE src/fors_generator.sv
+set_global_assignment -name SYSTEMVERILOG_FILE src/comp_sync.sv
+set_global_assignment -name SYSTEMVERILOG_FILE src/updown_counter.sv
+set_global_assignment -name SYSTEMVERILOG_FILE src/shadow_rdy.sv
+set_global_assignment -name SYSTEMVERILOG_FILE src/spi_slave.sv
+set_global_assignment -name SYSTEMVERILOG_FILE src/top.sv
+set_global_assignment -name SDC_FILE msadc_fpga.sdc
+
+# ---- Board clock / reset ------------------------------------------------------
+set_location_assignment PIN_25 -to CLK_50M      # X1 50 MHz -> CLKIN_50M, dedicated CLK1 (PIN_24 = 2nd crystal leg)
+set_location_assignment PIN_88 -to RST_N        # K3_RESET (S4), active LOW, on-board pull-up
+
+# ---- AFE interface (header P4, bank 8) ---------------------------------------
+set_location_assignment PIN_135 -to COMP_IN     # P4 <- DA20/AD8561 COMP  (X1.1:28)
+set_location_assignment PIN_136 -to FORS_OUT    # P4 -> DA17/ADG419 FORS  (X1.1:29)
+set_location_assignment PIN_137 -to CONT_OUT    # P4 -> DA18/ADG419 CONT  (X1.1:30)
+
+# ---- STM32H743 SPI1 interface (header P4, bank 8/7) ---------------------------
+set_location_assignment PIN_138 -to RDY         # P4 -> MCU PA1 (EXTI1)
+set_location_assignment PIN_129 -to SPI_SCK     # P4 <- MCU PA5 (AF5)
+set_location_assignment PIN_128 -to SPI_MOSI    # P4 <- MCU PA7 (AF5)
+set_location_assignment PIN_127 -to SPI_CSN     # P4 <- MCU PA4 (soft NSS)
+set_location_assignment PIN_126 -to SPI_MISO    # P4 -> MCU PA6 (AF5)
+
+# Safe idle levels while the MCU is in reset: CS high (bus idle).
+# RST_N (PIN_88) has an on-board pull-up; internal weak pull-up is NOT
+# supported at that location (Quartus 18.1).
+set_global_assignment -name WEAK_PULL_UP_RESISTOR ON -to SPI_CSN
+set_global_assignment -name WEAK_PULL_UP_RESISTOR ON -to SPI_MOSI
