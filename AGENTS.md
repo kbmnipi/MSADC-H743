@@ -52,7 +52,7 @@
 
   * `SYSCLK = 480 МГц`, `HSE = 25 МГц` (`PH0/PH1`), `LSE = 32.768 кГц` (`PC14/PC15`).
 
-  * Периферия: `SPI1` + `EXTI1` (ПЛИС), `ST7735` (`PE10–PE14`, SPI Mode 0, `INITR_GREENTAB`, палитра `RGB`, без софт-RST и без отдельного пина подсветки), клавиатура `4×4` (`PC0–PC3` / `PB0, PB1, PC4, PC5`), кнопка `PC13` (active HIGH), LED `PE3` (active HIGH), авто-нуль `AD7` (`PD0`), отладочный UART `USART3` (`PD8 TX / PD9 RX`).
+  * Периферия: `SPI1` + `EXTI1` (ПЛИС), `ST7735` (`PE10..PE14`: `LED=PE10`, `CS=PE11`, `SCL/SCK=PE12`, `DC=PE13`, `SDA=PE14`; SPI Mode 0; без софт-RST, сброс `SYS_RESET`; профиль `INITR_GREENTAB`/`RGB` для внешнего 1.8" уточнить на Шаге 2.5), клавиатура `4×4` (`PC0–PC3` / `PB0, PB1, PC4, PC5`), кнопка `PC13` (active HIGH), LED `PE3` (active HIGH), авто-нуль `AD7` (`PD0`), отладочный UART `USART3` (`PD8 TX / PD9 RX`).
 
 * **Фактическая ОЗУ/Flash STM32H743VIT6 (RM0433 Rev 9, Table 7 + Table 15):**
 

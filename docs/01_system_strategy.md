@@ -133,7 +133,7 @@ U_in ─[1—1']─[R39 75k]─┬─► Интегратор DA16.1 (C18 0.1м�
 | Функция | Пины STM32H743 | Примечание |
 |---|---|---|
 | Связь с ПЛИС (`SPI1` + `EXTI1`) | `PA1` (`RDY`), `PA4` (`CSN`), `PA5..PA7` (`SCK/MISO/MOSI`) | Soft CS, побайтовый обмен |
-| Дисплей `ST7735` | `PE10..PE14` | `INITR_GREENTAB`, `RGB`, сброс `SYS_RESET` |
+| Дисплей `ST7735` | `PE10..PE14` (`LED=PE10`, `CS=PE11`, `SCL/SCK=PE12`, `DC=PE13`, `SDA=PE14`) | SPI Mode 0, сброс `SYS_RESET`, профиль внешнего 1.8" уточнить |
 | Клавиатура `4×4` | `PC0..PC3` (Row) / `PB0, PB1, PC4, PC5` (Col pull-up) | Неблокирующее сканирование |
 | Кнопка / LED / Auto-Zero | `PC13` (Enter) / `PE3` (LED) / `PD0` (`AD7`) | `PD0 = LOW` включает `DA4` |
 | Отладочный `UART` | `PD8` (`TX`), `PD9` (`RX`) | `USART3`, `115200 8N1` |

@@ -29,9 +29,10 @@
  **
  **  ВНИМАНИЕ: startup_stm32h743xx.S копирует только [_sdata.._edata) из
  **  _sidata и обнуляет [_sbss.._ebss). Секции .dtcm/.dtcm_bss/.itcm/
- **  .backup_sram в эти циклы НЕ попадают: .dtcm/.dtcm_bss обнуляются
- **  явным кодом приложения (символы _sdtcm/_edtcm/_sdtcm_bss/_edtcm_bss),
- **  .itcm копируется кодом Шага 2.3 (символы _sitcm/_eitcm/_siitcm),
+ **  .backup_sram в эти циклы НЕ попадают: .dtcm копируется из Flash
+ **  явным кодом приложения (символы _sidtcm/_sdtcm/_edtcm), .dtcm_bss
+ **  обнуляется (символы _sdtcm_bss/_edtcm_bss),
+ **  .itcm копируется кодом Шага 2.3 (символы _siitcm/_sitcm/_eitcm),
  **  .backup_sram намеренно не трогается (питание от VBAT).
  **
  *****************************************************************************
@@ -187,9 +188,10 @@ SECTIONS
   _siitcm = LOADADDR(.itcm);
 
   /* DTCM: критичные данные ISR (кольцо отсчётов, суммы, флаги арбитража).
-     Startup-циклы их не покрывают — обнуляются кодом приложения
-     по _sdtcm/_edtcm и _sdtcm_bss/_edtcm_bss. */
-  .dtcm (NOLOAD) :
+     Startup-циклы их не покрывают: приложение копирует инициализированные
+     .dtcm из Flash по _sidtcm/_sdtcm/_edtcm и обнуляет .dtcm_bss по
+     _sdtcm_bss/_edtcm_bss. */
+  .dtcm :
   {
     . = ALIGN(4);
     _sdtcm = .;
@@ -197,7 +199,8 @@ SECTIONS
     *(.dtcm*)
     . = ALIGN(4);
     _edtcm = .;
-  } >DTCM
+  } >DTCM AT> FLASH
+  _sidtcm = LOADADDR(.dtcm);
 
   .dtcm_bss (NOLOAD) :
   {

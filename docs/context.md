@@ -6,9 +6,9 @@
 - **Документация:** сведена к единому канону (`AGENTS.md`, `HARDWARE_CONNECTIONS.md`, `01`–`04`, `08`).
 - **Этап 1 (ПЛИС) — ЗАВЕРШЁН (Шаги 1.1–1.3):** RTL с `CONT_OUT` и `pll_lock_in = lock_sync_q[1]`; проект Quartus `fpga/msadc_fpga` (`.qpf/.qsf/.sdc`), пины зафиксированы (`CLK_50M = PIN_25`, сигналы AFE/SPI — гребёнка `P4`); `pll_system` (ALTPLL 50→100 МГц) подключён, тайминг на `100 МГц` закрыт (`+1.359 нс`, `Fmax 115.73 МГц`); ресурсы `341 LE / 175 FF / 1 PLL`.
 - **Прошивка/отладчик:** `USB Blaster [USB-0]` проверен на `EP4CE6E22` (JTAG ID `020F10DD`): загрузка `.sof` в SRAM и программирование `EPCS4` (`msadc_fpga.jic` через SFL-загрузчик) — успешно; цепочка JTAG стабильна.
-- **MCU (`src/`):** среда — PlatformIO (`weact_mini_h743vitx`, `stm32cube`); каркас сборки собран (Шаг 2.1): собственный линкер `ld/stm32h743vit6_msadc.ld` + `src/main.c` (`HAL_Init()` + пустой цикл). Прикладной код ещё не написан.
+- **MCU (`src/`):** среда — PlatformIO (`weact_mini_h743vitx`, `stm32cube`); Шаг 2.1 завершён (линкер `ld/stm32h743vit6_msadc.ld`, сборка/map/stack); Шаг 2.2 завершён (`SystemClock_Config()` `480 МГц`, `PD0`/`PE3`/`PC13`, `USART3` `115200 8N1`, `.dtcm` loadable copy). Драйвер `SPI1/EXTI1`, UI `ST7735/4×4` и децимация ещё не написаны.
 
-> **СЛЕДУЮЩИЙ АКТИВНЫЙ ШАГ: Шаг 2.2 — Тактирование, GPIO и отладочный UART** (`SystemClock_Config()`, `PD0`/`PE3`/`PC13`, `USART3`).
+> **СЛЕДУЮЩИЙ АКТИВНЫЙ ШАГ: Шаг 2.3 — Драйвер связи с ПЛИС (`spi_comm` + `EXTI1` / `SPI1` ISR)** (`PA1`, `PA4..PA7`, побайтовый обмен с priming-кадром).
 
 ---
 
@@ -40,10 +40,10 @@
   2. `platformio.ini`: `board_build.ldscript`, `-fstack-usage`, `-Wl,-Map=${BUILD_DIR}/firmware.map`.
   3. `src/main.c`: явная очистка `.dtcm*` + `HAL_Init()` + `while (1)`; сборки `release` и `debug` — успешны (`firmware.bin` `3256` / `3412 Б`), `firmware.map`: `.isr_vector = 0x08000000`, `.data = 0x24000000`, `.bss = 0x24000010`, `.dtcm* = 0x20000000`, `._user_heap_stack = 0x20000000..0x20004200` (куча `512 Б` + стек `16 КБ`), `.backup_sram = 0x38800000`.
 
-- **Шаг 2.2 — Тактирование, GPIO и отладочный UART:**
-  1. Реализовать `SystemClock_Config()` (`HSE 25 МГц → 480 МГц`, `LSE 32.768 кГц`, `PLL1Q` для `SPI1`).
-  2. Настроить GPIO (`PD0` для `AD7` — заранее `HIGH` до перевода в Output; `PE3` LED; `PC13` кнопка) и `USART3` (`PD8/PD9`, `115200 8N1`).
-  3. Проверить сборку и базовый запуск на плате (прошивка через `STM32_Programmer_CLI.exe`).
+- **Шаг 2.2 — Тактирование, GPIO и отладочный UART — ВЫПОЛНЕНО:**
+  1. `SystemClock_Config()`: `HSE 25 МГц -> PLL1 480 МГц` (`PLLM=5`, `PLLN=96`, `PLLP=1`, `PLLQ=4`, `PLLR=2`), `LSE 32.768 кГц`, `AHB/APB = DIV2` (`HCLK/PCLK ≈ 240/120 МГц`), `FLASH_LATENCY_4`, `VOS0`, `PLL1Q -> SPI1/2/3`.
+  2. GPIO: `PD0` (`AD7`) заранее `HIGH` до Output, `PE3` LED off, `PC13` кнопка pull-down; `USART3` `PD8/PD9`, `115200 8N1`.
+  3. `.dtcm` в линкере сделана loadable из Flash (`_sidtcm`), `main.c` копирует `.dtcm` и обнуляет `.dtcm_bss`; сборки `release`/`debug` — успешны (`firmware.bin` `17304` / `17928 Б`).
 
 - **Шаг 2.3 — Драйвер связи с ПЛИС (`spi_comm` + `EXTI1` / `SPI1` ISR):**
   1. Настроить `PA1` (`EXTI1`) и `SPI1` (`PA4` soft CS, `PA5..PA7`, Mode 0, `3.75 МГц` на заглушке / `7.5 МГц` после PLL).
