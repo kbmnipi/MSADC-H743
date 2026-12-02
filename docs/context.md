@@ -6,9 +6,9 @@
 - **Документация:** сведена к единому канону (`AGENTS.md`, `HARDWARE_CONNECTIONS.md`, `01`–`04`, `08`).
 - **Этап 1 (ПЛИС) — ЗАВЕРШЁН (Шаги 1.1–1.3):** RTL с `CONT_OUT` и `pll_lock_in = lock_sync_q[1]`; проект Quartus `fpga/msadc_fpga` (`.qpf/.qsf/.sdc`), пины зафиксированы (`CLK_50M = PIN_25`, сигналы AFE/SPI — гребёнка `P4`); `pll_system` (ALTPLL 50→100 МГц) подключён, тайминг на `100 МГц` закрыт (`+1.359 нс`, `Fmax 115.73 МГц`); ресурсы `341 LE / 175 FF / 1 PLL`.
 - **Прошивка/отладчик:** `USB Blaster [USB-0]` проверен на `EP4CE6E22` (JTAG ID `020F10DD`): загрузка `.sof` в SRAM и программирование `EPCS4` (`msadc_fpga.jic` через SFL-загрузчик) — успешно; цепочка JTAG стабильна.
-- **MCU (`src/`):** код прошивки ещё не написан; среда — PlatformIO (`weact_mini_h743vitx`, `stm32cube`).
+- **MCU (`src/`):** среда — PlatformIO (`weact_mini_h743vitx`, `stm32cube`); каркас сборки собран (Шаг 2.1): собственный линкер `ld/stm32h743vit6_msadc.ld` + `src/main.c` (`HAL_Init()` + пустой цикл). Прикладной код ещё не написан.
 
-> **СЛЕДУЮЩИЙ АКТИВНЫЙ ШАГ: Шаг 2.1 — Линкер и каркас сборки MCU** (собственный `.ld` по `RM0433` + подключение в `platformio.ini`).
+> **СЛЕДУЮЩИЙ АКТИВНЫЙ ШАГ: Шаг 2.2 — Тактирование, GPIO и отладочный UART** (`SystemClock_Config()`, `PD0`/`PE3`/`PC13`, `USART3`).
 
 ---
 
@@ -35,8 +35,10 @@
 
 ### Этап 2 — Прошивка STM32H743 (PlatformIO)
 
-- **Шаг 2.1 — Линкер и каркас сборки:**
-  1. Написать собственный `.ld`-скрипт по `RM0433` (`DTCM 128 КБ`, `AXI SRAM 512 КБ`, `ITCM 64 КБ`, `SRAM2/3/4 = 16+32+4 КБ`, `Flash 0x081E0000` под калибровку) и подключить в `platformio.ini`.
+- **Шаг 2.1 — Линкер и каркас сборки — ВЫПОЛНЕНО:**
+  1. Собственный `.ld`-скрипт `ld/stm32h743vit6_msadc.ld` по `RM0433 Rev 9` (`Table 7`, `Table 15`): `FLASH = 1920K`, сектор калибровки `CAL_FLASH = 0x081E0000..0x081FFFFF` (`Bank2 Sector7`) не линкуется; стек (`_estack = 0x20020000`) и `.dtcm`/`.dtcm_bss` в `DTCM 128K`; `.data`/`.bss`/`.axi_sram` в `AXI SRAM 512K`; `.itcm` в `ITCM 64K`; `.backup_sram` в `Backup SRAM 0x38800000 4K`; резервные области `SRAM1 128K @0x30000000`, `SRAM2 128K @0x30020000`, `SRAM3 32K @0x30040000`, `SRAM4 64K @0x38000000`.
+  2. `platformio.ini`: `board_build.ldscript`, `-fstack-usage`, `-Wl,-Map=${BUILD_DIR}/firmware.map`.
+  3. `src/main.c`: явная очистка `.dtcm*` + `HAL_Init()` + `while (1)`; сборки `release` и `debug` — успешны (`firmware.bin` `3256` / `3412 Б`), `firmware.map`: `.isr_vector = 0x08000000`, `.data = 0x24000000`, `.bss = 0x24000010`, `.dtcm* = 0x20000000`, `._user_heap_stack = 0x20000000..0x20004200` (куча `512 Б` + стек `16 КБ`), `.backup_sram = 0x38800000`.
 
 - **Шаг 2.2 — Тактирование, GPIO и отладочный UART:**
   1. Реализовать `SystemClock_Config()` (`HSE 25 МГц → 480 МГц`, `LSE 32.768 кГц`, `PLL1Q` для `SPI1`).
