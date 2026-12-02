@@ -190,13 +190,19 @@ SECTIONS
   /* DTCM: критичные данные ISR (кольцо отсчётов, суммы, флаги арбитража).
      Startup-циклы их не покрывают: приложение копирует инициализированные
      .dtcm из Flash по _sidtcm/_sdtcm/_edtcm и обнуляет .dtcm_bss по
-     _sdtcm_bss/_edtcm_bss. */
+      _sdtcm_bss/_edtcm_bss.
+      Маска .dtcm с суффиксом развёрнута явно (.dtcm.text, .dtcm.data): шаблон
+      вида "dot-dtcm-star" перехватывал бы входы секции .dtcm_bss (NOLOAD) и
+      линковал их как инициализируемую .dtcm, то есть резервировал Flash-образ
+      кольца и лишал его обнуления. */
+
   .dtcm :
   {
     . = ALIGN(4);
     _sdtcm = .;
     *(.dtcm)
-    *(.dtcm*)
+    *(.dtcm.text*)
+    *(.dtcm.data*)
     . = ALIGN(4);
     _edtcm = .;
   } >DTCM AT> FLASH

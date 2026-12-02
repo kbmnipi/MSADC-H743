@@ -4,6 +4,8 @@
 
 #include "stm32h7xx_hal.h"
 
+#include "spi_comm.h"
+
 #define MSADC_AD7_PIN GPIO_PIN_0
 #define MSADC_AD7_PORT GPIOD
 #define MSADC_LED_PIN GPIO_PIN_3
@@ -200,9 +202,36 @@ static void msadc_print_banner(void)
     }
 }
 
+static void msadc_print_fpga(void)
+{
+    spi_comm_stats_t st;
+    char line[128];
+    int len;
+
+    spi_comm_get_stats(&st);
+    len = snprintf(line, sizeof(line),
+                   "acc=%lu rej=%lu err=%lu late=%lu | C=%ld | ST=%02lX n=%lu | DG=%02lX n=%lu\r\n",
+                   (unsigned long)st.accepted, (unsigned long)st.rejected,
+                   (unsigned long)st.spi_errors, (unsigned long)st.late_rdy,
+                   (long)st.last_sample, (unsigned long)st.status_byte,
+                   (unsigned long)st.status_reads, (unsigned long)st.diag_byte,
+                   (unsigned long)st.diag_reads);
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    if (len >= (int)sizeof(line)) {
+        len = (int)sizeof(line) - 1;
+    }
+    if (HAL_UART_Transmit(&huart3, (uint8_t *)line, (uint16_t)len, 1000U) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
 int main(void)
 {
     uint32_t led_due;
+    uint32_t report_due;
 
     msadc_dtcm_init();
 
@@ -217,10 +246,22 @@ int main(void)
     MX_USART3_UART_Init();
     msadc_print_banner();
 
+    if (spi_comm_init() != 0UL) {
+        Error_Handler();
+    }
+
     led_due = HAL_GetTick();
+    report_due = led_due;
     while (1) {
         uint32_t now = HAL_GetTick();
         uint8_t key_now;
+
+        if ((now - report_due) >= 1000U) {
+            report_due = now;
+            msadc_print_fpga();
+            spi_comm_request(SPI_COMM_REQ_STATUS);
+            spi_comm_request(SPI_COMM_REQ_DIAG);
+        }
 
         if ((now - led_due) >= 500U) {
             led_due = now;
