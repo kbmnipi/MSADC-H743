@@ -167,6 +167,11 @@ void HAL_UART_MspInit(UART_HandleTypeDef *huart)
     HAL_GPIO_Init(GPIOD, &init);
 }
 
+void SysTick_Handler(void)
+{
+    HAL_IncTick();
+}
+
 static void msadc_uart_write(const char *text)
 {
     (void)HAL_UART_Transmit(&huart3, (uint8_t *)text, (uint16_t)strlen(text), 1000U);
@@ -203,6 +208,10 @@ int main(void)
 
     HAL_Init();
     SystemClock_Config();
+
+    if (HAL_InitTick(TICK_INT_PRIORITY) != HAL_OK) {
+        Error_Handler();
+    }
 
     MX_GPIO_Init();
     MX_USART3_UART_Init();

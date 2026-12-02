@@ -43,7 +43,8 @@
 - **Шаг 2.2 — Тактирование, GPIO и отладочный UART — ВЫПОЛНЕНО:**
   1. `SystemClock_Config()`: `HSE 25 МГц -> PLL1 480 МГц` (`PLLM=5`, `PLLN=96`, `PLLP=1`, `PLLQ=4`, `PLLR=2`), `LSE 32.768 кГц`, `AHB/APB = DIV2` (`HCLK/PCLK ≈ 240/120 МГц`), `FLASH_LATENCY_4`, `VOS0`, `PLL1Q -> SPI1/2/3`.
   2. GPIO: `PD0` (`AD7`) заранее `HIGH` до Output, `PE3` LED off, `PC13` кнопка pull-down; `USART3` `PD8/PD9`, `115200 8N1`.
-  3. `.dtcm` в линкере сделана loadable из Flash (`_sidtcm`), `main.c` копирует `.dtcm` и обнуляет `.dtcm_bss`; сборки `release`/`debug` — успешны (`firmware.bin` `17304` / `17928 Б`).
+  3. `.dtcm` в линкере сделана loadable из Flash (`_sidtcm`), `main.c` копирует `.dtcm` и обнуляет `.dtcm_bss`; сборки `release`/`debug` — успешны (`firmware.bin` `17340` / `17972 Б`).
+  4. Платная проверка: добавлены `SysTick_Handler()` (`HAL_IncTick()`) и `HAL_InitTick()` после clock config; полный баннер USART3 получен через COM3: `MSADC-H743 SYS=480000000 HCLK=240000000 PCLK1=120000000`.
 
 - **Шаг 2.3 — Драйвер связи с ПЛИС (`spi_comm` + `EXTI1` / `SPI1` ISR):**
   1. Настроить `PA1` (`EXTI1`) и `SPI1` (`PA4` soft CS, `PA5..PA7`, Mode 0, `3.75 МГц` на заглушке / `7.5 МГц` после PLL).
