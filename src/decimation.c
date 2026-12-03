@@ -19,6 +19,8 @@
  */
 #include "decimation.h"
 
+#include "cal_store.h"
+
 #include "spi_comm.h"
 
 #include "stm32h7xx_hal.h"
@@ -107,6 +109,22 @@ static void reset_accum(void)
     s_state.window_resets++;
 }
 
+/* Флаги записи калибровки для cal_store (Шаг 2.4b) */
+static uint32_t cal_flags(void)
+{
+    uint32_t flags = 0U;
+
+    if (s_state.cal_valid != 0U) {
+        flags |= CAL_FLAG_CAL_VALID;
+        if (s_state.ref_ok != 0U) {
+            flags |= CAL_FLAG_REF_OK;
+        }
+    } else {
+        flags |= CAL_FLAG_CLEARED;
+    }
+    return flags;
+}
+
 /* Окно завершено: N отсчётов -> C_avg_N и U_out; следующее окно начинается непрерывно. */
 static void finish_window(void)
 {
@@ -157,6 +175,13 @@ static void finish_ref_check(void)
     s_state.sum_n = 0;
     s_state.filled = 0;
     s_state.window_resets++;
+
+    /* принятый K идёт в журнал Flash + зеркало BKPRAM; отклонённый — только в зеркало */
+    if (s_state.ref_ok != 0U) {
+        (void)cal_store_save_flash(s_state.b, s_state.k, s_state.sigma_z, cal_flags());
+    } else {
+        (void)cal_store_save_bkpram(s_state.b, s_state.k, s_state.sigma_z, cal_flags());
+    }
 }
 
 /* z_k и СКО по M отсчётам; базовая линия — EMA (первый запуск задаёт B = z_0). */
@@ -185,6 +210,9 @@ static void finish_auto_zero(void)
     s_state.sum_n = 0;
     s_state.filled = 0;
     s_state.window_resets++;
+
+    /* зеркало Backup SRAM: быстрое сохранение {B, K, sigma_z} после Auto-Zero */
+    (void)cal_store_save_bkpram(s_state.b, s_state.k, s_state.sigma_z, cal_flags());
 }
 
 void decimation_init(void)
@@ -251,6 +279,32 @@ uint32_t decimation_window_ms(void)
 
 void decimation_reset_window(void)
 {
+    reset_accum();
+}
+
+void decimation_apply_calibration(double b, double k, double sigma_z,
+                                  uint8_t cal_valid, uint8_t ref_ok)
+{
+    s_state.b = b;
+    if (k > 0.0) {
+        s_state.k = k;
+    } else {
+        s_state.k = DECIMATION_K_NOM;
+        s_state.errors++;
+    }
+    s_state.sigma_z = sigma_z;
+    s_state.cal_valid = (cal_valid != 0U) ? 1U : 0U;
+    s_state.ref_ok = (ref_ok != 0U) ? 1U : 0U;
+    reset_accum();
+}
+
+void decimation_reset_calibration(void)
+{
+    s_state.b = 0.0;
+    s_state.k = DECIMATION_K_NOM;
+    s_state.sigma_z = 0.0;
+    s_state.cal_valid = 0U;
+    s_state.ref_ok = 0U;
     reset_accum();
 }
 

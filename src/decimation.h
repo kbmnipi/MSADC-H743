@@ -84,6 +84,14 @@ uint32_t decimation_window_ms(void);        /* W = N * 1000 / DECIMATION_FORS_RA
 /* Сброс накопления окна без изменения B (запрос сторожевого таймера потока данных) */
 void decimation_reset_window(void);
 
+/* Шаг 2.4b: применение восстановленной из cal_store калибровки. Накопление окна
+   сбрасывается; k <= 0 отбрасывается (остаётся DECIMATION_K_NOM) и учитывается в errors. */
+void decimation_apply_calibration(double b, double k, double sigma_z,
+                                  uint8_t cal_valid, uint8_t ref_ok);
+
+/* Шаг 2.4b: сброс калибровки в номинал (B = 0, K = DECIMATION_K_NOM, sigma_z = 0) */
+void decimation_reset_calibration(void);
+
 /* 0 = запущено, 1 = занято (уже выполняется калибровка) */
 uint8_t decimation_start_auto_zero(void);
 

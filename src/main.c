@@ -8,6 +8,8 @@
 
 #include "decimation.h"
 
+#include "cal_store.h"
+
 #define MSADC_AD7_PIN GPIO_PIN_0
 #define MSADC_AD7_PORT GPIOD
 #define MSADC_LED_PIN GPIO_PIN_3
@@ -381,6 +383,56 @@ static void msadc_print_ref_check(const decimation_status_t *st)
     msadc_uart_write(line);
 }
 
+static const char *msadc_cal_source_name(cal_source_t src)
+{
+    if (src == CAL_SRC_BKPRAM) {
+        return "BKPRAM";
+    }
+    if (src == CAL_SRC_FLASH) {
+        return "FLASH";
+    }
+    return "NONE";
+}
+
+static void msadc_print_cal_restore(cal_source_t src, const cal_record_t *rec, uint8_t valid)
+{
+    char line[128];
+    int len;
+
+    len = snprintf(line, sizeof(line),
+                   "CAL src=%s seq=%lu B=%ldmcd K=%ldnV SIG=%ldmcd fl=%lX valid=%u\r\n",
+                   msadc_cal_source_name(src), (unsigned long)rec->seq,
+                   (long)(rec->b * 1000.0), (long)(rec->k * 1.0e9),
+                   (long)(rec->sigma_z * 1000.0), (unsigned long)rec->flags,
+                   (unsigned)valid);
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(line);
+}
+
+static void msadc_print_calstore(void)
+{
+    cal_store_stats_t cs;
+    char line[128];
+    int len;
+
+    cal_store_get_stats(&cs);
+    len = snprintf(line, sizeof(line),
+                   "CAL seq=%lu nxt=%lu src=%s bkp=%lu fer=%lu fwr=%lu ferr=%lu ber=%lu bad=%lu\r\n",
+                   (unsigned long)cs.last_seq, (unsigned long)cs.next_slot,
+                   msadc_cal_source_name(cs.source), (unsigned long)cs.bkp_writes,
+                   (unsigned long)cs.flash_erases, (unsigned long)cs.flash_writes,
+                   (unsigned long)cs.flash_errors, (unsigned long)cs.bkp_errors,
+                   (unsigned long)cs.bad_records);
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(line);
+}
+
 /* Короткое нажатие PC13 (< 2 с) = запуск Auto-Zero (проверка на столе) */
 static void msadc_key_scan(uint32_t now)
 {
@@ -402,7 +454,15 @@ static void msadc_key_scan(uint32_t now)
     if (raw == 0U && (now - msadc_key_change_ms) >= MSADC_KEY_DEBOUNCE_MS) {
         msadc_key_state = 0U;
         if ((msadc_key_change_ms - msadc_key_press_ms) >= MSADC_KEY_LONG_MS) {
-            msadc_uart_write("KEY long (reserved)\r\n");
+            /* калибровка в номинал + запись CAL_FLAG_CLEARED в зеркало и журнал,
+               затем немедленный Auto-Zero (docs/04 5: длинное нажатие = сброс) */
+            decimation_reset_calibration();
+            msadc_uart_write(cal_store_clear() == 0U ? "CAL cleared\r\n" : "CAL clear ERR\r\n");
+            if (decimation_start_auto_zero() == 0U) {
+                msadc_uart_write("AZ start\r\n");
+            } else {
+                msadc_uart_write("AZ busy\r\n");
+            }
         } else if (decimation_start_auto_zero() == 0U) {
             msadc_uart_write("AZ start\r\n");
         } else {
@@ -416,6 +476,9 @@ int main(void)
     uint32_t led_due;
     uint32_t report_due;
     uint32_t now;
+    cal_source_t cal_src;
+    cal_record_t rec;
+    uint8_t cal_valid;
 
     msadc_dtcm_init();
 
@@ -435,6 +498,15 @@ int main(void)
     }
 
     decimation_init();
+
+    cal_src = (cal_source_t)cal_store_init();
+    cal_valid = 0U;
+    if (cal_store_load(&rec) != 0U && cal_store_is_valid() != 0U) {
+        cal_valid = 1U;
+        decimation_apply_calibration(rec.b, rec.k, rec.sigma_z, 1U,
+                                     (rec.flags & CAL_FLAG_REF_OK) != 0U ? 1U : 0U);
+    }
+    msadc_print_cal_restore(cal_src, &rec, cal_valid);
 
     now = HAL_GetTick();
     led_due = now;
@@ -475,6 +547,7 @@ int main(void)
             report_due = now;
             msadc_print_decimation();
             msadc_print_watchdog();
+            msadc_print_calstore();
             msadc_print_fpga();
             spi_comm_request(SPI_COMM_REQ_STATUS);
             spi_comm_request(SPI_COMM_REQ_DIAG);
