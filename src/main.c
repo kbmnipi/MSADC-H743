@@ -6,12 +6,27 @@
 
 #include "spi_comm.h"
 
+#include "decimation.h"
+
 #define MSADC_AD7_PIN GPIO_PIN_0
 #define MSADC_AD7_PORT GPIOD
 #define MSADC_LED_PIN GPIO_PIN_3
 #define MSADC_LED_PORT GPIOE
 #define MSADC_KEY_PIN GPIO_PIN_13
 #define MSADC_KEY_PORT GPIOC
+
+/* Сторожевой таймер потока данных (docs/04 6): проверка каждые 50 мс, расхождение
+   принятых отсчётов с FORS_RATE * dt более +/-3 периода дважды подряд -> ресинк */
+#define MSADC_WD_PERIOD_MS 50U
+#define MSADC_WD_TOLERANCE 3
+
+/* Отладочный отчёт USART3: раз в 1 с, дополнительно по готовности окна (не чаще) */
+#define MSADC_REPORT_MS 1000U
+#define MSADC_REPORT_WINDOW_MS 250U
+
+/* Кнопка PC13: антидребезг 30 мс, короткое нажатие (< 2 с) = запуск Auto-Zero */
+#define MSADC_KEY_DEBOUNCE_MS 30U
+#define MSADC_KEY_LONG_MS 2000U
 
 extern uint32_t _sidtcm[];
 extern uint32_t _sdtcm[];
@@ -22,7 +37,22 @@ extern uint32_t _edtcm_bss[];
 static UART_HandleTypeDef huart3;
 static volatile uint32_t msadc_init_error;
 static volatile uint8_t msadc_led_on;
-static volatile uint8_t msadc_key_prev;
+
+static uint32_t msadc_wd_due;
+static uint32_t msadc_wd_accepted_last;
+static uint32_t msadc_wd_events;
+static uint8_t msadc_wd_armed;
+static uint8_t msadc_wd_miss;
+
+static uint8_t msadc_key_raw;
+static uint8_t msadc_key_state;
+static uint32_t msadc_key_change_ms;
+static uint32_t msadc_key_press_ms;
+
+static uint32_t msadc_ev_windows;
+static uint32_t msadc_ev_az;
+static uint32_t msadc_ev_ref;
+static uint32_t msadc_window_print_ms;
 
 static void Error_Handler(void)
 {
@@ -228,10 +258,164 @@ static void msadc_print_fpga(void)
     }
 }
 
+/* Сторожевой таймер потока данных (docs/04 6): принятые отсчёты против FORS_RATE * dt.
+   Два подряд расхождения больше +/-3 периода -> запрос STATUS в ISR и сброс окна (B не трогать). */
+static void msadc_data_watchdog(uint32_t now)
+{
+    spi_comm_stats_t st;
+    uint32_t dt;
+    uint32_t expected;
+    int64_t diff;
+
+    dt = now - msadc_wd_due;
+    msadc_wd_due = now;
+
+    spi_comm_get_stats(&st);
+    if (msadc_wd_armed == 0U) {
+        msadc_wd_accepted_last = st.accepted;
+        if (st.accepted != 0UL) {
+            msadc_wd_armed = 1U;
+        }
+        return;
+    }
+
+    expected = (uint32_t)(((uint64_t)DECIMATION_FORS_RATE_HZ * (uint64_t)dt + 500ULL) / 1000ULL);
+    diff = (int64_t)(st.accepted - msadc_wd_accepted_last) - (int64_t)expected;
+    msadc_wd_accepted_last = st.accepted;
+
+    if (diff > (int64_t)MSADC_WD_TOLERANCE || diff < -(int64_t)MSADC_WD_TOLERANCE) {
+        msadc_wd_miss++;
+        if (msadc_wd_miss >= 2U) {
+            msadc_wd_miss = 0U;
+            msadc_wd_events++;
+            spi_comm_request(SPI_COMM_REQ_STATUS);
+            decimation_reset_window();
+        }
+    } else {
+        msadc_wd_miss = 0U;
+    }
+}
+
+static void msadc_print_decimation(void)
+{
+    decimation_status_t st;
+    char line[128];
+    int len;
+
+    decimation_get_status(&st);
+    len = snprintf(line, sizeof(line),
+                   "DEC N=%u W=%lums U=%lduV B=%ldmcd SIG=%ldmcd K=%ldnV CAL=%u\r\n",
+                   (unsigned)st.n, (unsigned long)decimation_window_ms(),
+                   (long)(st.u_out * 1.0e6), (long)(st.b * 1000.0),
+                   (long)(st.sigma_z * 1000.0), (long)(st.k * 1.0e9),
+                   (unsigned)st.cal_valid);
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(line);
+}
+
+static void msadc_print_watchdog(void)
+{
+    decimation_status_t st;
+    char line[128];
+    int len;
+
+    decimation_get_status(&st);
+    len = snprintf(line, sizeof(line),
+                   "WD ev=%lu wins=%lu ovr=%lu rst=%lu azd=%lu err=%lu\r\n",
+                   (unsigned long)msadc_wd_events, (unsigned long)st.windows_done,
+                   (unsigned long)st.ring_overruns, (unsigned long)st.window_resets,
+                   (unsigned long)st.az_discarded, (unsigned long)st.errors);
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(line);
+}
+
+static void msadc_print_window(const decimation_status_t *st)
+{
+    char line[64];
+    int len;
+
+    len = snprintf(line, sizeof(line), "W N=%u U=%lduV\r\n",
+                   (unsigned)st->n, (long)(st->u_out * 1.0e6));
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(line);
+}
+
+static void msadc_print_auto_zero(const decimation_status_t *st)
+{
+    char line[128];
+    int len;
+
+    len = snprintf(line, sizeof(line),
+                   "AZ k=%lu z=%ldmcd B=%ldmcd SIG=%ldmcd\r\n",
+                   (unsigned long)st->az_count, (long)(st->z_last * 1000.0),
+                   (long)(st->b * 1000.0), (long)(st->sigma_z * 1000.0));
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(line);
+}
+
+static void msadc_print_ref_check(const decimation_status_t *st)
+{
+    char line[128];
+    int len;
+
+    len = snprintf(line, sizeof(line),
+                   "REF k=%lu Vcal=%ldmV Kmeas=%ldnV ok=%u\r\n",
+                   (unsigned long)st->ref_count, (long)(st->v_cal * 1.0e3),
+                   (long)(st->k_meas * 1.0e9), (unsigned)st->ref_ok);
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(line);
+}
+
+/* Короткое нажатие PC13 (< 2 с) = запуск Auto-Zero (проверка на столе) */
+static void msadc_key_scan(uint32_t now)
+{
+    uint8_t raw = (HAL_GPIO_ReadPin(MSADC_KEY_PORT, MSADC_KEY_PIN) == GPIO_PIN_SET) ? 1U : 0U;
+
+    if (raw != msadc_key_raw) {
+        msadc_key_raw = raw;
+        msadc_key_change_ms = now;
+    }
+
+    if (msadc_key_state == 0U) {
+        if (raw == 1U && (now - msadc_key_change_ms) >= MSADC_KEY_DEBOUNCE_MS) {
+            msadc_key_state = 1U;
+            msadc_key_press_ms = msadc_key_change_ms;
+        }
+        return;
+    }
+
+    if (raw == 0U && (now - msadc_key_change_ms) >= MSADC_KEY_DEBOUNCE_MS) {
+        msadc_key_state = 0U;
+        if ((msadc_key_change_ms - msadc_key_press_ms) >= MSADC_KEY_LONG_MS) {
+            msadc_uart_write("KEY long (reserved)\r\n");
+        } else if (decimation_start_auto_zero() == 0U) {
+            msadc_uart_write("AZ start\r\n");
+        } else {
+            msadc_uart_write("AZ busy\r\n");
+        }
+    }
+}
+
 int main(void)
 {
     uint32_t led_due;
     uint32_t report_due;
+    uint32_t now;
 
     msadc_dtcm_init();
 
@@ -250,14 +434,47 @@ int main(void)
         Error_Handler();
     }
 
-    led_due = HAL_GetTick();
-    report_due = led_due;
-    while (1) {
-        uint32_t now = HAL_GetTick();
-        uint8_t key_now;
+    decimation_init();
 
-        if ((now - report_due) >= 1000U) {
+    now = HAL_GetTick();
+    led_due = now;
+    report_due = now;
+    msadc_wd_due = now;
+    msadc_key_change_ms = now;
+    msadc_window_print_ms = now;
+
+    while (1) {
+        decimation_status_t st;
+
+        now = HAL_GetTick();
+
+        decimation_run();
+        decimation_get_status(&st);
+
+        if (st.az_count != msadc_ev_az) {
+            msadc_ev_az = st.az_count;
+            msadc_print_auto_zero(&st);
+        }
+        if (st.ref_count != msadc_ev_ref) {
+            msadc_ev_ref = st.ref_count;
+            msadc_print_ref_check(&st);
+        }
+        if (st.windows_done != msadc_ev_windows) {
+            msadc_ev_windows = st.windows_done;
+            if ((now - msadc_window_print_ms) >= MSADC_REPORT_WINDOW_MS) {
+                msadc_window_print_ms = now;
+                msadc_print_window(&st);
+            }
+        }
+
+        if ((now - msadc_wd_due) >= MSADC_WD_PERIOD_MS) {
+            msadc_data_watchdog(now);
+        }
+
+        if ((now - report_due) >= MSADC_REPORT_MS) {
             report_due = now;
+            msadc_print_decimation();
+            msadc_print_watchdog();
             msadc_print_fpga();
             spi_comm_request(SPI_COMM_REQ_STATUS);
             spi_comm_request(SPI_COMM_REQ_DIAG);
@@ -270,10 +487,6 @@ int main(void)
                               msadc_led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
         }
 
-        key_now = (HAL_GPIO_ReadPin(MSADC_KEY_PORT, MSADC_KEY_PIN) == GPIO_PIN_SET) ? 1U : 0U;
-        if (key_now && !msadc_key_prev) {
-            msadc_uart_write("PC13 pressed\r\n");
-        }
-        msadc_key_prev = key_now;
+        msadc_key_scan(now);
     }
 }
