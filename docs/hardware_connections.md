@@ -33,8 +33,12 @@
 | `ST7735` (внешний TFT `128×160`) | **PE10..PE14** | `LED=PE10`, `CS=PE11`, `SCL/SCK=PE12`, `DC=PE13`, `SDA=PE14` | SPI Mode 0 на `SPI4` (`SCK=PE12`/`MOSI=PE14` AF5, `7.5 МГц`; `CS=PE11`, `DC=PE13` — обычные выходы); сброс = `SYS_RESET` (выдержка `>= 150 мс`); подсветка `PE10` активный `LOW`; профиль `INITR_GREENTAB`/`RGB` (окна `CASET 2..129` / `RASET 1..160`, `MADCTL=0xC0` без BGR, `INVOFF`) — принят Шагом 2.5a |
 | `Enter / Confirm` | **PC13** | `GPIO Input` | Штатная кнопка платы, Active HIGH |
 | `Status LED` | **PE3** | `GPIO Output` | Синий светодиод, Active HIGH |
-| `AD7` (Auto-Zero `DA4`) | **PD0** | `GPIO Output` | `LOW` = реле `DA4` замкнуто (`1—1′` на «мекку»). До настройки в Output — уровень `HIGH` |
+| `AD7` (реле авто-нуля `DA4`) | **PE7** | `GPIO Output` | `LOW` = реле замкнуто (`1—1′` на «мекку»). До настройки в Output — уровень `HIGH` |
+| `AD8` (реле калибровки `DA9`) | **PE8** | `GPIO Output` (резерв) | `LOW` = замкнуто: подача `U_ион` через `R17 = 2 кОм ±0.5 %` на `1—1′` (`V_cal_eff = U_ион * 75.0 / 77.0 = 6.818 В`) |
+| `AD6` (входное реле `DA3`) | **PE9** | `GPIO Output` (резерв) | `LOW` = вход `U_in` подключён к `1—1′`; `HIGH` = вход разомкнут (`Auto-Zero` / `REF-CHECK`) |
 | `Debug UART` | **PD8 / PD9** | `USART3_TX / USART3_RX` | Отладочный вывод (`115200 8N1`) через внешний UART-адаптер / MiniDebugger |
+
+**Реле (гребёнка `PE7/PE8/PE9` на плате MCU запаяна):** `DA4 (AD7 = PE7)`, `DA9 (AD8 = PE8)`, `DA3 (AD6 = PE9)` — оптореле `PLA140`, управление `LOW` = замкнуто; состояние реле по режимам — `docs/08_ANALOG_BOARD_MAP.md` §1.
 
 ---
 

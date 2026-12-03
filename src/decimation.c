@@ -28,10 +28,11 @@
 #include <math.h>
 #include <string.h>
 
-/* Линия авто-нуля AD7 = PD0 (docs/01 3, docs/04 4): LOW = оптореле DA4 замкнуто.
-   Пин уже настроен как output в main.c (MX_GPIO_Init), здесь только управление. */
-#define DECIMATION_AD7_PORT GPIOD
-#define DECIMATION_AD7_PIN  GPIO_PIN_0
+/* Линия авто-нуля AD7 = PE7 (docs/HARDWARE_CONNECTIONS 3): LOW = оптореле DA4
+   замкнуто (вход 1—1′ на «мекку»). Пин уже настроен как output в main.c
+   (MX_GPIO_Init, заранее HIGH), здесь только управление. */
+#define DECIMATION_AD7_PORT GPIOE
+#define DECIMATION_AD7_PIN  GPIO_PIN_7
 
 /* Линейный код окна в периодах (канон: docs/02 2.2) */
 static const uint16_t s_n_table[DEC_WINDOW_COUNT] = {32U, 80U, 256U, 320U};

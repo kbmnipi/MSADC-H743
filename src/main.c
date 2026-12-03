@@ -15,8 +15,12 @@
 
 #include "iwdg.h"
 
-#define MSADC_AD7_PIN GPIO_PIN_0
-#define MSADC_AD7_PORT GPIOD
+/* Реле авто-нуля/калибровки на гребёнке PE7/PE8/PE9 (docs/HARDWARE_CONNECTIONS 3):
+   PE7 = AD7 (DA4, авто-нуль на «мекку», LOW = замкнуто);
+   PE8 = AD8 (DA9, подача U_ион через R17 = 2 кОм на 1—1′, LOW = замкнуто) — резерв;
+   PE9 = AD6 (DA3, входной ключ в 1—1′, LOW = вход подключён) — резерв. */
+#define MSADC_AD7_PIN GPIO_PIN_7
+#define MSADC_AD7_PORT GPIOE
 #define MSADC_LED_PIN GPIO_PIN_3
 #define MSADC_LED_PORT GPIOE
 #define MSADC_KEY_PIN GPIO_PIN_13

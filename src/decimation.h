@@ -31,6 +31,10 @@
 #define DECIMATION_REF_N 320U
 #define DECIMATION_REF_TOLERANCE 0.02
 
+/* Номинал V_cal_eff для REF-CHECK: инжекция U_ион = 7.0 В через R17 = 2 кОм (DA9),
+   Rc = R39 = 75 кОм: V_cal_eff = U_ион * Rc / (Rc + R17) = 7 * 75 / 77 = 6.818 В */
+#define DECIMATION_V_CAL_EFF (7.0 * 75.0 / 77.0)
+
 /* Линейный код окна (младший разряд таблицы docs/02 2.2) */
 typedef enum {
     DEC_WINDOW_FAST = 0,     /* N = 32,  W = 40 ms  @ 800 Гц */

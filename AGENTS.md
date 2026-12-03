@@ -40,7 +40,7 @@
 
   * Ключи: `DA17` (`ADG419`, `VL = +5 В`) ← `FORS_OUT`; `DA18` (`ADG419`, `VL = +5 В`) ← `CONT_OUT`. Уровни `3.3 В` ПЛИС проходят без преобразователя (`VIH = 2.4 В`).
 
-  * Авто-нуль: оптореле `DA4` (`PLA140`), управляется линией `AD7` от MCU (`PD0`, `LOW` = вход замкнут на «мекку»).
+  * Реле (гребёнка `PE7/PE8/PE9` на плате MCU запаяна, все — оптореле `PLA140`, `LOW` = замкнуто): `DA3` = `AD6` (`PE9`, входной ключ `U_in → 1—1′`), `DA4` = `AD7` (`PE7`, `1—1′` на «мекку» при авто-нуле), `DA9` = `AD8` (`PE8`, подача `U_ион` через `R17 = 2 кОм ±0.5 %` на `1—1′` при `REF-CHECK`). ВREF-CHECK: `V_cal_eff = U_ион * 75.0 / 77.0 = 6.818 В` (`DECIMATION_V_CAL_EFF`).
 
 * **ПЛИС (`EP4CE6E22C8N`):**
 
@@ -54,7 +54,7 @@
 
   * `SYSCLK = 480 МГц`, `HSE = 25 МГц` (`PH0/PH1`), `LSE = 32.768 кГц` (`PC14/PC15`).
 
-  * Периферия: `SPI1` + `EXTI1` (ПЛИС), `ST7735` (`PE10..PE14`: `LED=PE10`, `CS=PE11`, `SCL/SCK=PE12`, `DC=PE13`, `SDA=PE14`; SPI Mode 0 на `SPI4` (SCK/MOSI = `PE12`/`PE14` AF5, `7.5 МГц`; CS/DC — обычные выходы); без софт-RST, сброс `SYS_RESET` (выдержка `>= 150 мс`); профиль `INITR_GREENTAB`/`RGB` подтверждён на Шаге 2.5a (окна `CASET 2..129` / `RASET 1..160`, `MADCTL=0xC0` без BGR, `INVOFF`, BL активный `LOW`), клавиатура `4×4` (`PC0–PC3` / `PB0, PB1, PC4, PC5`), кнопка `PC13` (active HIGH), LED `PE3` (active HIGH), авто-нуль `AD7` (`PD0`), отладочный UART `USART3` (`PD8 TX / PD9 RX`), аппаратный `IWDG1` (LSI/64, reload 800 — `1.09…3.01 с`, кормится из `main loop`).
+  * Периферия: `SPI1` + `EXTI1` (ПЛИС), `ST7735` (`PE10..PE14`: `LED=PE10`, `CS=PE11`, `SCL/SCK=PE12`, `DC=PE13`, `SDA=PE14`; SPI Mode 0 на `SPI4` (SCK/MOSI = `PE12`/`PE14` AF5, `7.5 МГц`; CS/DC — обычные выходы); без софт-RST, сброс `SYS_RESET` (выдержка `>= 150 мс`); профиль `INITR_GREENTAB`/`RGB` подтверждён на Шаге 2.5a (окна `CASET 2..129` / `RASET 1..160`, `MADCTL=0xC0` без BGR, `INVOFF`, BL активный `LOW`), клавиатура `4×4` (`PC0–PC3` / `PB0, PB1, PC4, PC5`), кнопка `PC13` (active HIGH), LED `PE3` (active HIGH), реле `AD7=PE7` (`DA4`), `AD8=PE8` (`DA9`), `AD6=PE9` (`DA3`), отладочный UART `USART3` (`PD8 TX / PD9 RX`), аппаратный `IWDG1` (LSI/64, reload 800 — `1.09…3.01 с`, кормится из `main loop`).
 
 * **Фактическая ОЗУ/Flash STM32H743VIT6 (RM0433 Rev 9, Table 7 + Table 15):**
 
