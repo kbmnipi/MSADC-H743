@@ -15,12 +15,16 @@
 
 #include "iwdg.h"
 
-/* Реле авто-нуля/калибровки на гребёнке PE7/PE8/PE9 (docs/HARDWARE_CONNECTIONS 3):
-   PE7 = AD7 (DA4, авто-нуль на «мекку», LOW = замкнуто);
-   PE8 = AD8 (DA9, подача U_ион через R17 = 2 кОм на 1—1′, LOW = замкнуто) — резерв;
-   PE9 = AD6 (DA3, входной ключ в 1—1′, LOW = вход подключён) — резерв. */
-#define MSADC_AD7_PIN GPIO_PIN_7
-#define MSADC_AD7_PORT GPIOE
+#include "relays.h"
+
+#include "keypad.h"
+
+#include "autocal.h"
+
+#include "ui.h"
+
+/* Реле авто-нуля/калибровки на гребёнке PE7/PE8/PE9 управляет модуль src/relays.c
+   (PE9 = AD6/DA3 вход, PE7 = AD7/DA4 ноль, PE8 = AD8/DA9 опора; LOW = замкнуто). */
 #define MSADC_LED_PIN GPIO_PIN_3
 #define MSADC_LED_PORT GPIOE
 #define MSADC_KEY_PIN GPIO_PIN_13
@@ -64,6 +68,9 @@ static uint32_t msadc_ev_windows;
 static uint32_t msadc_ev_az;
 static uint32_t msadc_ev_ref;
 static uint32_t msadc_window_print_ms;
+
+/* Общий буфер форматирования отладочных строк (главный цикл однопоточный) */
+static char msadc_line[96];
 
 static void Error_Handler(void)
 {
@@ -148,12 +155,11 @@ static void MX_GPIO_Init(void)
     __HAL_RCC_GPIOD_CLK_ENABLE();
     __HAL_RCC_GPIOE_CLK_ENABLE();
 
-    HAL_GPIO_WritePin(MSADC_AD7_PORT, MSADC_AD7_PIN, GPIO_PIN_SET);
-    init.Pin = MSADC_AD7_PIN;
-    init.Mode = GPIO_MODE_OUTPUT_PP;
-    init.Pull = GPIO_NOPULL;
-    init.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(MSADC_AD7_PORT, &init);
+    /* Реле DA3/DA4/DA9 (PE9/PE7/PE8) настраивает модуль relays: PE9 = LOW сразу,
+       PE7/PE8 = HIGH до перевода в Output (src/relays.c) */
+    if (relays_init() != 0U) {
+        Error_Handler();
+    }
 
     HAL_GPIO_WritePin(MSADC_LED_PORT, MSADC_LED_PIN, GPIO_PIN_RESET);
     init.Pin = MSADC_LED_PIN;
@@ -343,7 +349,7 @@ static void msadc_print_watchdog(void)
                    "WD ev=%lu wins=%lu ovr=%lu rst=%lu azd=%lu err=%lu\r\n",
                    (unsigned long)msadc_wd_events, (unsigned long)st.windows_done,
                    (unsigned long)st.ring_overruns, (unsigned long)st.window_resets,
-                   (unsigned long)st.az_discarded, (unsigned long)st.errors);
+                   (unsigned long)st.settled_discarded, (unsigned long)st.errors);
     if (len < 0) {
         Error_Handler();
         return;
@@ -387,9 +393,12 @@ static void msadc_print_ref_check(const decimation_status_t *st)
     int len;
 
     len = snprintf(line, sizeof(line),
-                   "REF k=%lu Vcal=%ldmV Kmeas=%ldnV ok=%u\r\n",
-                   (unsigned long)st->ref_count, (long)(st->v_cal * 1.0e3),
-                   (long)(st->k_meas * 1.0e9), (unsigned)st->ref_ok);
+                   "REF q=%u N=%lu Vcal=%luuV Kmeas=%ldnV ok=%u\r\n",
+                   (unsigned)st->ref_quick,
+                   (unsigned long)((st->ref_quick != 0U) ? DECIMATION_REF_QUICK_N
+                                                        : DECIMATION_REF_N),
+                   (unsigned long)st->v_cal_uv, (long)(st->k_meas * 1.0e9),
+                   (unsigned)st->ref_ok);
     if (len < 0) {
         Error_Handler();
         return;
@@ -447,110 +456,170 @@ static void msadc_print_calstore(void)
     msadc_uart_write(line);
 }
 
-/* UI ST7735 (Шаг 2.5a): полный перерисов текста раз в MSADC_UI_PERIOD_MS,
-   строки кадра выгружаются ступенчато (st7735_flush_step) каждым проходом
-   главного цикла. Форматирование — только целыми ("%f" в newlib-nano недоступен). */
+/* Реле, автокалибровка и UI (Шаг 2.5b): уровни реле и запрос FSM, действующее V_cal
+   (мкВ) и V_cal_eff после делителя R17/Rc, план автокалибровки, счётчики клавиатуры
+   и UI. Каждая строка короче 128 символов — один HAL_UART_Transmit на строку. */
+static void msadc_print_calctl(uint32_t now)
+{
+    decimation_status_t st;
+    long eff_v1000; /* V_cal_eff, милливольты: печатается как "I.FFF V" */
+    long eff_abs;
+    int len;
+
+    decimation_get_status(&st);
+    eff_v1000 = lround(decimation_v_cal_eff() * 1000.0);
+    eff_abs = (eff_v1000 < 0L) ? -eff_v1000 : eff_v1000;
+
+    len = snprintf(msadc_line, sizeof(msadc_line),
+                   "CALCTL vcal=%luuV eff=%ld.%03ldV rly=%u req=%u sw=%lums tr=%lu ab=%lu rerr=%lu lv=%lu\r\n",
+                   (unsigned long)decimation_v_cal_uv(), eff_v1000 / 1000, eff_abs % 1000,
+                   (unsigned)relays_levels(), (unsigned)relays_requested(),
+                   (unsigned long)relays_switch_ms(), (unsigned long)relays_transitions(),
+                   (unsigned long)st.break_aborts, (unsigned long)relays_errors(),
+                   (unsigned long)relays_lock_violations());
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(msadc_line);
+
+    len = snprintf(msadc_line, sizeof(msadc_line),
+                   "AUTO on=%u warm=%u left=%lus azin=%lu refin=%lu azT=%lu refT=%lu skip=%lu\r\n",
+                   (unsigned)autocal_enabled(), (unsigned)autocal_warmup(),
+                   (unsigned long)(autocal_warmup_remain_ms(now) / 1000UL),
+                   (unsigned long)autocal_az_due_ms(now), (unsigned long)autocal_ref_due_ms(now),
+                   (unsigned long)autocal_az_triggers(), (unsigned long)autocal_ref_triggers(),
+                   (unsigned long)autocal_skipped());
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(msadc_line);
+
+    len = snprintf(msadc_line, sizeof(msadc_line),
+                   "UI keys=%lu amb=%lu kerr=%lu ign=%lu menu=%u vref=%u disc=%lu err=%lu/%lu/%lu\r\n",
+                   (unsigned long)keypad_events(), (unsigned long)keypad_ambiguous(),
+                   (unsigned long)keypad_errors(), (unsigned long)ui_ignored_keys(),
+                   (unsigned)ui_menu_open(), (unsigned)ui_vref_edit(),
+                   (unsigned long)st.settled_discarded, (unsigned long)st7735_errors(),
+                   (unsigned long)iwdg_errors(), (unsigned long)st7735_cfg_retries());
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(msadc_line);
+}
+
+/* UI ST7735 (Шаг 2.5a/2.5b): перерисовка кадра раз в MSADC_UI_PERIOD_MS модулем
+   src/ui.c (альбом 160x128, бейджи, крупное U_out, параметры в 2 колонки, меню);
+   строки кадра выгружаются ступенчато st7735_flush_step() каждым проходом цикла. */
 #define MSADC_UI_PERIOD_MS 250U
 
-/* Крупное U_out: |U| >= 1 В -> "I.FFF" (единица "V"), иначе "I.F" в мВ ("mV") */
-static void msadc_fmt_value(double u, char *out, uint32_t n, const char **unit)
+/* Клавиатура 4x4 (Шаг 2.5b): события -> ui_key() -> команды главного цикла */
+static void msadc_start_auto_zero(void)
 {
-    double au = fabs(u);
-    long ip;
-    long fp;
-
-    if (au >= 1.0) {
-        long mv1000 = lround(u * 1000.0);
-        ip = mv1000 / 1000;
-        fp = mv1000 % 1000;
-        if (fp < 0L) {
-            fp = -fp;
-        }
-        snprintf(out, n, "%ld.%03ld", ip, fp);
-        *unit = "V";
+    if (decimation_start_auto_zero() == 0U) {
+        msadc_uart_write("AZ start\r\n");
     } else {
-        long mv10 = lround(u * 10000.0);
-        ip = mv10 / 10;
-        fp = mv10 % 10;
-        if (fp < 0L) {
-            fp = -fp;
-        }
-        snprintf(out, n, "%ld.%ld", ip, fp);
-        *unit = "mV";
+        msadc_uart_write("AZ busy\r\n");
     }
 }
 
-static void msadc_ui_draw(const decimation_status_t *st, const spi_comm_stats_t *f)
+static void msadc_clear_calibration(void)
 {
-    char line[40];
-    char value[24];
-    const char *unit;
-    const char *mode;
-    uint8_t scale = 3U;
-    uint16_t x;
-    uint16_t len;
-
-    /* Строка статуса: N, режим/состояние, CAL, SATURATION_FAULT */
-    mode = (st->az_active != 0U) ? "AZ" : ((st->ref_active != 0U) ? "REF" : "WIN");
-    snprintf(line, sizeof(line), "N=%u %s %s%s",
-             (unsigned)st->n, mode,
-             (st->cal_valid != 0U) ? "CAL" : "---",
-             ((f->status_byte & SPI_COMM_STATUS_SAT_FAULT) != 0U) ? " FLT" : "");
-    st7735_text(1U, 1U, line, 1U,
-                ((f->status_byte & SPI_COMM_STATUS_SAT_FAULT) != 0U) ? ST7735_RED : ST7735_WHITE,
-                ST7735_BLACK);
-
-    /* Крупное текущее U_out (автовыбор мВ/В) + единица под ним */
-    msadc_fmt_value(st->u_out, value, sizeof(value), &unit);
-    len = (uint16_t)strlen(value);
-    if (len > 7U) {
-        scale = 2U;
-    }
-    x = (uint16_t)((ST7735_WIDTH + 1U - (uint32_t)len * 6U * scale) / 2U);
-    st7735_text(x, 20U, value, scale,
-                (st->az_active != 0U) ? ST7735_CYAN
-                : ((st->ref_active != 0U) ? ST7735_YELLOW : ST7735_WHITE),
-                ST7735_BLACK);
-    len = (uint16_t)strlen(unit);
-    x = (uint16_t)((ST7735_WIDTH + 1U - (uint32_t)len * 12U) / 2U);
-    st7735_text(x, 44U, unit, 2U, ST7735_WHITE, ST7735_BLACK);
-
-    /* Параметры: B (код), K (мкВ/код), sigma_z (DIAG K: EDGES-биты DIAG-байта) */
-    {
-        long b10 = lround(st->b * 10.0);
-        long k10 = lround(st->k * 1.0e7);
-        long s10 = lround(st->sigma_z * 10.0);
-        long bf = b10 % 10;
-        long kf = k10 % 10;
-        long sf = s10 % 10;
-
-        if (bf < 0L) {
-            bf = -bf;
-        }
-        if (kf < 0L) {
-            kf = -kf;
-        }
-        if (sf < 0L) {
-            sf = -sf;
-        }
-        snprintf(line, sizeof(line), "B=%ld.%ldc", b10 / 10, bf);
-        st7735_text(1U, 64U, line, 1U, ST7735_WHITE, ST7735_BLACK);
-        snprintf(line, sizeof(line), "K=%ld.%lduV", k10 / 10, kf);
-        st7735_text(1U, 76U, line, 1U, ST7735_WHITE, ST7735_BLACK);
-        snprintf(line, sizeof(line), "S=%ld.%ldc", s10 / 10, sf);
-        st7735_text(1U, 88U, line, 1U, ST7735_WHITE, ST7735_BLACK);
-    }
-    snprintf(line, sizeof(line), "DG=%02lX ST=%02lX",
-             (unsigned long)f->diag_byte, (unsigned long)f->status_byte);
-    st7735_text(1U, 100U, line, 1U, ST7735_WHITE, ST7735_BLACK);
-    snprintf(line, sizeof(line), "E:%lu/%lu/%lu",
-             (unsigned long)st7735_errors(), (unsigned long)iwdg_errors(),
-             (unsigned long)st7735_cfg_retries());
-    st7735_text(1U, 112U, line, 1U, ST7735_WHITE, ST7735_BLACK);
+    /* калибровка в номинал + CAL_FLAG_CLEARED в зеркало и журнал, затем Auto-Zero
+       (docs/04 5: сброс калибровки требует немедленного замера нуля) */
+    decimation_reset_calibration();
+    msadc_uart_write(cal_store_clear() == 0U ? "CAL cleared\r\n" : "CAL clear ERR\r\n");
+    msadc_start_auto_zero();
 }
 
-/* Короткое нажатие PC13 (< 2 с) = запуск Auto-Zero (проверка на столе) */
+static void msadc_handle_cmd(ui_cmd_t cmd)
+{
+    decimation_status_t st;
+
+    if (cmd == UI_CMD_NONE) {
+        return;
+    }
+
+    switch (cmd) {
+    case UI_CMD_WINDOW_NEXT: {
+        decimation_window_t w = decimation_get_window();
+
+        w = (decimation_window_t)(((uint32_t)w + 1U) % (uint32_t)DEC_WINDOW_COUNT);
+        if (decimation_set_window(w) != 0U) {
+            msadc_uart_write("N set ERR\r\n");
+            break;
+        }
+        snprintf(msadc_line, sizeof(msadc_line), "N set %u (%lums)\r\n",
+                 (unsigned)decimation_window_periods(),
+                 (unsigned long)decimation_window_ms());
+        msadc_uart_write(msadc_line);
+        break;
+    }
+    case UI_CMD_AUTOCAL_TOGGLE:
+        autocal_set_enabled((uint8_t)(autocal_enabled() ^ 1U));
+        msadc_uart_write((autocal_enabled() != 0U) ? "AUTO CAL ON\r\n" : "AUTO CAL OFF\r\n");
+        break;
+    case UI_CMD_AUTO_ZERO:
+        msadc_start_auto_zero();
+        break;
+    case UI_CMD_REF_CHECK:
+        decimation_get_status(&st);
+        snprintf(msadc_line, sizeof(msadc_line), "REF start vcal=%luuV B=%s\r\n",
+                 (unsigned long)decimation_v_cal_uv(),
+                 (st.cal_valid != 0U) ? "set" : "unset");
+        msadc_uart_write(msadc_line);
+        if (decimation_start_ref_check() != 0U) {
+            msadc_uart_write("REF busy/no-B\r\n");
+        }
+        break;
+    case UI_CMD_VREF_SAVE: {
+        long eff_mv;
+        long eff_abs;
+
+        if (decimation_set_v_cal_uv(ui_vref_uv()) != 0U) {
+            msadc_uart_write("VREF bad\r\n");
+            break;
+        }
+        if (decimation_save_calibration() != 0U) {
+            msadc_uart_write("VREF save ERR\r\n");
+            break;
+        }
+        eff_mv = lround(decimation_v_cal_eff() * 1000.0);
+        eff_abs = (eff_mv < 0L) ? -eff_mv : eff_mv;
+        snprintf(msadc_line, sizeof(msadc_line), "VREF saved %luuV eff=%ld.%03ldV\r\n",
+                 (unsigned long)decimation_v_cal_uv(), eff_mv / 1000, eff_abs % 1000);
+        msadc_uart_write(msadc_line);
+        break;
+    }
+    case UI_CMD_CAL_CLEAR:
+        msadc_clear_calibration();
+        break;
+    default:
+        msadc_uart_write("UI cmd ??\r\n");
+        break;
+    }
+}
+
 static void msadc_key_scan(uint32_t now)
+{
+    char key;
+    ui_cmd_t cmd;
+
+    keypad_scan(now);
+
+    while ((key = keypad_get_event()) != 0) {
+        cmd = ui_key(key);
+        snprintf(msadc_line, sizeof(msadc_line), "KEY '%c' cmd=%u menu=%u vref=%u\r\n", key,
+                 (unsigned)cmd, (unsigned)ui_menu_open(), (unsigned)ui_vref_edit());
+        msadc_uart_write(msadc_line);
+        msadc_handle_cmd(cmd);
+    }
+}
+
+/* Кнопка платы PC13: короткое (< 2 с) = Auto-Zero, длинное = сброс калибровки */
+static void msadc_pc13_scan(uint32_t now)
 {
     uint8_t raw = (HAL_GPIO_ReadPin(MSADC_KEY_PORT, MSADC_KEY_PIN) == GPIO_PIN_SET) ? 1U : 0U;
 
@@ -570,21 +639,40 @@ static void msadc_key_scan(uint32_t now)
     if (raw == 0U && (now - msadc_key_change_ms) >= MSADC_KEY_DEBOUNCE_MS) {
         msadc_key_state = 0U;
         if ((msadc_key_change_ms - msadc_key_press_ms) >= MSADC_KEY_LONG_MS) {
-            /* калибровка в номинал + запись CAL_FLAG_CLEARED в зеркало и журнал,
-               затем немедленный Auto-Zero (docs/04 5: длинное нажатие = сброс) */
-            decimation_reset_calibration();
-            msadc_uart_write(cal_store_clear() == 0U ? "CAL cleared\r\n" : "CAL clear ERR\r\n");
-            if (decimation_start_auto_zero() == 0U) {
-                msadc_uart_write("AZ start\r\n");
-            } else {
-                msadc_uart_write("AZ busy\r\n");
-            }
-        } else if (decimation_start_auto_zero() == 0U) {
-            msadc_uart_write("AZ start\r\n");
+            msadc_clear_calibration();
         } else {
-            msadc_uart_write("AZ busy\r\n");
+            msadc_start_auto_zero();
         }
     }
+}
+
+static void msadc_ui_refresh(const decimation_status_t *st, const spi_comm_stats_t *f,
+                             uint32_t now)
+{
+    ui_input_t in;
+    ui_err_t err;
+    cal_store_stats_t cs;
+
+    err.lcd = st7735_errors();
+    err.lcd_cfg = st7735_cfg_retries();
+    err.iwdg = iwdg_errors();
+    err.key = keypad_errors() + keypad_ambiguous();
+    err.relay = relays_errors();
+    err.auto_skip = autocal_skipped();
+
+    cal_store_get_stats(&cs);
+
+    in.dec = st;
+    in.spi = f;
+    in.err = &err;
+    in.cal_seq = cs.last_seq;
+    in.relay_levels = relays_levels();
+    in.auto_on = autocal_enabled();
+    in.warmup = autocal_warmup();
+    in.az_due_ms = autocal_az_due_ms(now);
+    in.ref_due_ms = autocal_ref_due_ms(now);
+
+    ui_draw(&in);
 }
 
 int main(void)
@@ -641,7 +729,16 @@ int main(void)
         Error_Handler();
     }
 
+    /* Клавиатура 4x4 и UI: ui_init() читает действующий v_cal_uv из cal_store,
+       поэтому идёт после cal_store_init(); autocal_init() — после st7735_init(),
+       чтобы блокирующая инициализация дисплея не входила в окно плановых запусков */
+    if (keypad_init() != 0U) {
+        Error_Handler();
+    }
+    ui_init();
+
     now = HAL_GetTick();
+    autocal_init(now);
     led_due = now;
     report_due = now;
     ui_due = now;
@@ -654,6 +751,8 @@ int main(void)
 
         now = HAL_GetTick();
 
+        relays_run();
+        autocal_run(now);
         decimation_run();
         decimation_get_status(&st);
 
@@ -683,6 +782,7 @@ int main(void)
             msadc_print_watchdog();
             msadc_print_calstore();
             msadc_print_fpga();
+            msadc_print_calctl(now);
             spi_comm_request(SPI_COMM_REQ_STATUS);
             spi_comm_request(SPI_COMM_REQ_DIAG);
         }
@@ -695,13 +795,14 @@ int main(void)
         }
 
         msadc_key_scan(now);
+        msadc_pc13_scan(now);
 
         if ((now - ui_due) >= MSADC_UI_PERIOD_MS) {
             spi_comm_stats_t f;
 
             ui_due = now;
             spi_comm_get_stats(&f);
-            msadc_ui_draw(&st, &f);
+            msadc_ui_refresh(&st, &f, now);
         }
         st7735_flush_step();
         iwdg_refresh();

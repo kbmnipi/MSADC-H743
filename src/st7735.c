@@ -1,10 +1,19 @@
 /*
- * st7735.c — Шаг 2.5a: драйвер внешнего TFT 1.8" ST7735 (128x160, RGB565).
+ * st7735.c — Шаг 2.5a/2.5b: драйвер внешнего TFT 1.8" ST7735 (RGB565), альбом 160x128.
  *
  * Канон API — src/st7735.h; канон инициализации — Adafruit ST7735
  * (Adafruit_ST7735.cpp, профиль INITR_GREENTAB для 1.8" 128x160: Rcmd1 +
- * Rcmd2green + Rcmd3, окна CASET 2..129 / RASET 1..160), палитра RGB по
- * решению Шага 2.5: MADCTL = MX|MY (0xC0, без BGR), INVOFF.
+ * Rcmd2green + Rcmd3), палитра RGB по решению Шага 2.5 (MADCTL без BGR), INVOFF.
+ *
+ * ОРИЕНТАЦИЯ (Шаг 2.5b): MADCTL = 0xC0 = MY|MV (row/column exchange, без BGR) —
+ * каноническое значение Adafruit setRotation(1) для ST7735 (green tab 0xC8 =
+ * MY|MV|BGR, портрет = 0xA8 = MX|MY|BGR). Обмен осями означает, что CASET
+ * соответствует длинной оси панели (160 затворов, смещение rowstart = 1), а RASET —
+ * короткой (128 источников, смещение colstart = 2): окна CASET 1..160 / RASET 2..129.
+ * В Шаге 2.5a тот же 0xC0 сочетался с портретными окнами 2..129 / 1..160, то есть
+ * обмен был включён при непереставленных окнах. Теперь обмен и окна согласованы:
+ * логические координаты кадра 0..159 (X) и 0..127 (Y) покрывают все активные
+ * пиксели панели без 2-пиксельной мёртвой полосы по краю.
  *
  * ШИНА. SPI4 выбрана потому, что её AF5-пины (SCK=PE12, MOSI=PE14) совпадают
  * с гребёнкой экрана; PE11 (ниша SPI4_NSS) и PE13 (ниша SPI4_MISO) работают
@@ -22,10 +31,10 @@
  * команды, внутри одного CS допускаются несколько транзакций (команда, затем
  * данные с переключением DC).
  *
- * КАДР. s_fb 128*160 uint16_t = 40 960 Б в AXI SRAM (секция .axi_sram NOLOAD,
+ * КАДР. s_fb 160*128 uint16_t = 40 960 Б в AXI SRAM (секция .axi_sram NOLOAD,
  * проверена в ld/stm32h743vit6_msadc.ld). Строка отправляется одним RAMWR на
- * окно CASET 2..129 / RASET (y+1) — смещения green tab 2/1 применяются к окну,
- * логические координаты вызовов — 0..127 / 0..159.
+ * окно CASET 1..160 / RASET (y+2) — смещения green tab 1/2 применяются к окнам,
+ * логические координаты вызовов — 0..159 / 0..127.
  *
  * ЗАДЕРЖКИ ИНИЦИАЛИЗАЦИИ: выдержка после NRST >= 150 мс (HAL_Delay перед
  * первой командой) плюс SWRESET 150 мс + SLPOUT 500 мс + NORON 10 мс +
@@ -57,9 +66,11 @@
 /* D2PCLK2 = 120 МГц (AHB/APB /2 в SystemClock_Config), /16 -> 7.5 МГц. */
 #define LCD_SPI4_PRESCALER SPI_BAUDRATEPRESCALER_16
 
-/* Смещения окна green tab 1.8" (Adafruit INITR_GREENTAB): colstart=2, rowstart=1. */
-#define LCD_COLSTART 2U
-#define LCD_ROWSTART 1U
+/* Смещения окна green tab 1.8" в альбомном режиме (обмен осями):
+   X/CASET = длинная ось панели (160 затворов, rowstart = 1),
+   Y/RASET = короткая ось панели (128 источников, colstart = 2). */
+#define LCD_XSTART 1U
+#define LCD_YSTART 2U
 
 /* Коды ST7735 (Adafruit_ST7735.h / ST7735R datasheet commands) */
 #define LCD_CMD_SWRESET 0x01U
@@ -89,7 +100,8 @@
 
 /* Формат таблиц как в Adafruit: [кол-во команд] {cmd, args|0x80-флаг задержки,
    [задержка], args...}. Значения перенесены дословно из Rcmd1/Rcmd2green/Rcmd3,
-   кроме MADCTL: 0xC0 (MX|MY|RGB) вместо 0xC8 (MX|MY|BGR) — палитра RGB. */
+   кроме MADCTL: 0xC0 = MY|MV без BGR (альбомный режим, Adafruit rotation 1 для
+   green tab = 0xC8 = MY|MV|BGR), и RASET/CASET: окна переставлены под обмен осями. */
 static const uint8_t s_init_r1[] = {
     15U,
     LCD_CMD_SWRESET, 0x80U, 150U,
@@ -111,8 +123,8 @@ static const uint8_t s_init_r1[] = {
 
 static const uint8_t s_init_r2_green[] = {
     2U,
-    LCD_CMD_CASET, 4U, 0x00U, LCD_COLSTART, 0x00U, LCD_COLSTART + 127U,
-    LCD_CMD_RASET, 4U, 0x00U, LCD_ROWSTART, 0x00U, LCD_ROWSTART + 159U,
+    LCD_CMD_CASET, 4U, 0x00U, LCD_XSTART, 0x00U, LCD_XSTART + 159U,
+    LCD_CMD_RASET, 4U, 0x00U, LCD_YSTART, 0x00U, LCD_YSTART + 127U,
 };
 
 static const uint8_t s_init_r3[] = {
@@ -369,9 +381,9 @@ static void lcd_write_row(uint16_t y)
 
 static void lcd_flush_row(uint16_t y)
 {
-    uint16_t mem = (uint16_t)(y + LCD_ROWSTART);
-    uint8_t caset[4] = { 0x00U, (uint8_t)LCD_COLSTART, 0x00U,
-                         (uint8_t)(LCD_COLSTART + ST7735_WIDTH - 1U) };
+    uint16_t mem = (uint16_t)(y + LCD_YSTART);
+    uint8_t caset[4] = { 0x00U, (uint8_t)LCD_XSTART, 0x00U,
+                         (uint8_t)(LCD_XSTART + ST7735_WIDTH - 1U) };
     uint8_t raset[4] = { (uint8_t)(mem >> 8), (uint8_t)mem,
                          (uint8_t)(mem >> 8), (uint8_t)mem };
 
@@ -524,6 +536,28 @@ void st7735_fill(uint16_t color)
         s_dirty[r] = 0xFFFFFFFFUL;
     }
     s_flush_row = 0UL;
+}
+
+void st7735_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color)
+{
+    uint16_t i;
+    uint16_t j;
+
+    if ((x >= ST7735_WIDTH) || (y >= ST7735_HEIGHT)) {
+        s_errors++;
+        return;
+    }
+    if ((uint32_t)x + w > ST7735_WIDTH) {
+        w = (uint16_t)(ST7735_WIDTH - x);
+    }
+    if ((uint32_t)y + h > ST7735_HEIGHT) {
+        h = (uint16_t)(ST7735_HEIGHT - y);
+    }
+    for (j = 0U; j < h; j++) {
+        for (i = 0U; i < w; i++) {
+            lcd_set_pixel((uint16_t)(x + i), (uint16_t)(y + j), color);
+        }
+    }
 }
 
 void st7735_text(uint16_t x, uint16_t y, const char *text, uint8_t scale,

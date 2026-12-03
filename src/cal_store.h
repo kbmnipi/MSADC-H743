@@ -43,6 +43,13 @@
 #define CAL_FLAG_REF_OK    0x00000002U /* масштаб K принят REF-CHECK */
 #define CAL_FLAG_CLEARED   0x00000004U /* калибровка сброшена в номинал */
 
+/* Образцовое напряжение REF-CHECK, мкВ (U_ион на входе DA9, ДО делителя R17/Rc).
+   Шагом 2.5b используется резервное поле выровненной вставки (offset 12): запись
+   остаётся 64 байта, crc32 — на offset 44, и значение попадает в область CRC.
+   Записи Шага 2.4 имеют здесь 0 -> cal_record_v_cal_uv() возвращает номинал. */
+#define CAL_V_CAL_UV_DEFAULT 7000000U /* 7.000000 В (LTZ1000ACH, Uоп) */
+#define CAL_V_CAL_UV_MAX     9990000U /* потолок ввода 9.990000 В */
+
 typedef enum {
     CAL_SRC_NONE = 0,    /* годной записи нет ни в Backup SRAM, ни в Flash */
     CAL_SRC_BKPRAM = 1,  /* восстановлено из зеркала Backup SRAM */
@@ -53,7 +60,7 @@ typedef struct {
     uint32_t magic;       /* CAL_MAGIC */
     uint32_t version;     /* CAL_VERSION */
     uint32_t seq;         /* монотонный номер записи */
-    uint32_t reserved0;   /* выравнивание double-полей (всегда 0) */
+    uint32_t v_cal_uv;    /* образцовое напряжение REF-CHECK, мкВ (0 = номинал) */
     double b;             /* базовая линия B, коды */
     double k;             /* масштаб K, В/код */
     double sigma_z;       /* СКО Auto-Zero, коды */
@@ -89,6 +96,15 @@ uint8_t cal_store_load(cal_record_t *out);
 
 /* 1 = восстановленная запись годна к применению (CAL_VALID и не CLEARED) */
 uint8_t cal_store_is_valid(void);
+
+/* Образцовое напряжение из записи; 0 / 0xFFFFFFFF (старые записи Шага 2.4) -> номинал */
+uint32_t cal_record_v_cal_uv(const cal_record_t *rec);
+
+/* Действующее образцовое напряжение REF-CHECK, мкВ: значение, которым штампуется
+   каждая новая запись журнала. Инициализируется из восстановленной записи.
+   Setter: 0 = принято, 1 = отклонено (0 или > CAL_V_CAL_UV_MAX). */
+uint32_t cal_store_v_cal_uv(void);
+uint8_t cal_store_set_v_cal_uv(uint32_t v_cal_uv);
 
 /* Быстрое обновление зеркала Backup SRAM (после Auto-Zero) */
 uint8_t cal_store_save_bkpram(double b, double k, double sigma_z, uint32_t flags);

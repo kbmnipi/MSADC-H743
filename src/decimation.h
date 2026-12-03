@@ -1,13 +1,26 @@
 /*
- * decimation.h — Шаг 2.4a: децимация (окно N периодов), Auto-Zero (M = 80), REF-CHECK.
+ * decimation.h — Шаг 2.4 / 2.5b: децимация (окно N периодов), Auto-Zero (M = 80),
+ * REF-CHECK (фоновый N = 80 и ручной N = 320 x 4), управление тремя реле.
  *
  * Канон: docs/01_SYSTEM_STRATEGY.md 6-7, docs/02_MATHEMATICAL_MODEL.md 1.4 и 2,
- * docs/04_MCU_ARCHITECTURE.md 4-5.
+ * docs/04_MCU_ARCHITECTURE.md 4-5, docs/08_ANALOG_BOARD_MAP.md 1 (матрица реле).
  *
  * Поток отсчётов потребляется из кольца spi_comm (DTCM) потребителем: модуль хранит
  * собственный индекс tail и читает spi_comm_ring_at(tail) до spi_comm_ring_head().
  * Все вызовы — только из главного цикла: модуль не содержит ISR и не обращается к SPI1.
  * Окно N задаётся в периодах, длительность W = N / DECIMATION_FORS_RATE_HZ.
+ *
+ * РЕЛЕ (Шаг 2.5b). FSM запрашивает целевой режим модуля relays и ждёт relays_ready():
+ * break-before-make (>= 15 мс все разомкнуто) и установление (>= 100 мс) обеспечивает
+ * relays.c, поэтому одновременно LOW может быть только одно из DA3 / DA4 / DA9.
+ * Последовательности:
+ *   Auto-Zero   : DA3 off -> DA4 on -> M = 80 -> DA4 off -> DA3 on
+ *   REF-CHECK   : DA3 off -> DA9 on -> окна N -> DA9 off -> DA3 on
+ * Отсчёты break/settle/возврата в измерение отбрасываются (settled_discarded).
+ *
+ * V_cal (Шаг 2.5b): образцовое напряжение берётся из cal_store (v_cal_uv, мкВ,
+ * U_ион на входе DA9) и пересчитывается с учётом делителя R17 = 2 кОм / Rc = R39
+ * = 75 кОм: V_cal_eff = (v_cal_uv * 1e-6) * (75.0 / 77.0).
  */
 #ifndef DECIMATION_H
 #define DECIMATION_H
@@ -20,20 +33,32 @@
 /* K_v,nom = Uop * Rc / (Rop * T_ticks) = 7 * 75 / (20 * 125000) = 210 мкВ/код */
 #define DECIMATION_K_NOM 210.0e-6
 
+/* Делитель инжекции REF-CHECK: R17 = 2 кОм (DA9) последовательно с Rc = R39 = 75 кОм */
+#define DECIMATION_R17_DIVIDER (75.0 / 77.0)
+
+/* Номинал V_cal_eff: U_ион = 7.0 В (CAL_V_CAL_UV_DEFAULT) -> 7 * 75 / 77 = 6.818 В */
+#define DECIMATION_V_CAL_EFF (7.0 * DECIMATION_R17_DIVIDER)
+
 /* Auto-Zero: M = 80 отсчётов (кратно 80 -> точное подавление 50 и 60 Гц),
-   выдержка установления >= 100 мс, EMA: B += (z_k - B) / 20 */
+   EMA: B += (z_k - B) / 20. Установление после замыкания DA4 обеспечивает
+   relays.c (RELAYS_SETTLE_MS >= DECIMATION_AZ_SETTLE_MS). */
 #define DECIMATION_AZ_M 80U
 #define DECIMATION_AZ_SETTLE_MS 100U
 #define DECIMATION_AZ_EMA_DIVISOR 20.0
 
-/* REF-CHECK: >= 4 окна N = 320 при заданном V_cal, допуск K = +/-2 % от DECIMATION_K_NOM */
+/* Ручной REF-CHECK: 4 окна N = 320 при заданном V_cal, допуск K = +/-2 % от номинала,
+   принятый K записывается в журнал Flash. */
 #define DECIMATION_REF_WINDOWS 4U
 #define DECIMATION_REF_N 320U
 #define DECIMATION_REF_TOLERANCE 0.02
 
-/* Номинал V_cal_eff для REF-CHECK: инжекция U_ион = 7.0 В через R17 = 2 кОм (DA9),
-   Rc = R39 = 75 кОм: V_cal_eff = U_ион * Rc / (Rc + R17) = 7 * 75 / 77 = 6.818 В */
-#define DECIMATION_V_CAL_EFF (7.0 * 75.0 / 77.0)
+/* Фоновый REF-CHECK: 1 окно N = 80 (100 мс @ 800 Гц), K обновляется только в
+   DTCM и зеркале Backup SRAM, без записей во Flash. */
+#define DECIMATION_REF_QUICK_WINDOWS 1U
+#define DECIMATION_REF_QUICK_N 80U
+
+/* Прерывание калибровки, если relays не переходят в целевой режим за это время */
+#define DECIMATION_BREAK_TIMEOUT_MS 1000U
 
 /* Линейный код окна (младший разряд таблицы docs/02 2.2) */
 typedef enum {
@@ -45,9 +70,10 @@ typedef enum {
 } decimation_window_t;
 
 typedef enum {
-    DEC_PHASE_WINDOW = 0,    /* непрерывное накопление окна N */
-    DEC_PHASE_AZ_SETTLE = 1, /* AD7 = LOW, вход замкнут, отсчёты установления отбрасываются */
-    DEC_PHASE_AZ_SAMPLE = 2  /* сбор M = 80 отсчётов нуля */
+    DEC_PHASE_WINDOW = 0,    /* непрерывное накопление окна N (DA3 = LOW) */
+    DEC_PHASE_BREAK = 1,     /* переход реле в break_target; отсчёты отбрасываются */
+    DEC_PHASE_AZ_SAMPLE = 2, /* сбор M = 80 отсчётов нуля (DA4 = LOW) */
+    DEC_PHASE_REF_SAMPLE = 3 /* accumulation окон REF-CHECK (DA9 = LOW) */
 } decimation_phase_t;
 
 typedef struct {
@@ -56,24 +82,29 @@ typedef struct {
     uint32_t windows_done;    /* монотонный счётчик завершённых окон */
     int64_t sum_n;            /* точная сумма C[k] текущего окна */
     double c_avg;             /* C_avg_N последнего завершённого окна, коды */
-    double u_out;             /* U_out = (C_avg_N - B) * K, В */
+    double u_out;             /* U_out = (C_avg_N - B) * K, В (замораживается при AZ/REF) */
     double b;                 /* базовая линия B, коды */
     double k;                 /* масштаб K, В/код */
     double sigma_z;           /* СКО Auto-Zero, коды */
     double z_last;            /* z_k последнего завершённого Auto-Zero, коды */
-    double v_cal;             /* образцовое напряжение запущенного/завершённого REF-CHECK, В */
+    double v_cal;             /* V_cal_eff запущенного/завершённого REF-CHECK, В */
+    uint32_t v_cal_uv;        /* образцовое напряжение (U_ион до делителя), мкВ */
     double k_meas;            /* K, измеренный последним REF-CHECK, В/код */
     uint8_t cal_valid;        /* 1 = B задана первым Auto-Zero */
     uint8_t ref_ok;           /* 1 = k_meas в допуске DECIMATION_REF_TOLERANCE */
-    uint8_t az_active;        /* 1 = Auto-Zero выполняется (AD7 = LOW) */
+    uint8_t az_active;        /* 1 = Auto-Zero выполняется */
     uint8_t ref_active;       /* 1 = REF-CHECK выполняется */
+    uint8_t ref_quick;        /* род REF-CHECK: 1 = фоновый (N = 80, без Flash), 0 = ручной;
+                                 после завершения сохраняется как род последнего завершённого */
+    uint8_t relay_mode;       /* relays_mode_t, запрашиваемый FSM (0 = нет запроса) */
     decimation_phase_t phase;
     uint32_t az_count;        /* монотонный счётчик завершённых Auto-Zero */
     uint32_t ref_count;       /* монотонный счётчик завершённых REF-CHECK */
-    uint16_t ref_windows;     /* завершённые окна текущего REF-CHECK, 0..4 */
+    uint16_t ref_windows;     /* завершённые окна текущего REF-CHECK */
     uint32_t ring_overruns;   /* потерянные отсчёты кольца (отставание потребителя) */
-    uint32_t window_resets;   /* сбросы накопления окна (ресинк / смена N / Auto-Zero) */
-    uint32_t az_discarded;    /* отсчёты установления, отброшенные Auto-Zero */
+    uint32_t window_resets;   /* сбросы накопления окна (ресинк / смена N / калибровка) */
+    uint32_t settled_discarded; /* отсчёты, отброшенные в break/settle/возврате в измерение */
+    uint32_t break_aborts;    /* калибровки, прерванные по DECIMATION_BREAK_TIMEOUT_MS */
     uint32_t errors;          /* неверные аргументы и запрещённые переходы FSM */
 } decimation_status_t;
 
@@ -88,22 +119,36 @@ uint32_t decimation_window_ms(void);        /* W = N * 1000 / DECIMATION_FORS_RA
 /* Сброс накопления окна без изменения B (запрос сторожевого таймера потока данных) */
 void decimation_reset_window(void);
 
-/* Шаг 2.4b: применение восстановленной из cal_store калибровки. Накопление окна
-   сбрасывается; k <= 0 отбрасывается (остаётся DECIMATION_K_NOM) и учитывается в errors. */
+/* Применение восстановленной из cal_store калибровки. Накопление окна
+   сбрасывается; k <= 0 отбрасывается (остаётся DECIMATION_K_NOM) и учитывается в errors.
+   Образцовое напряжение (v_cal_uv) восстанавливает сам cal_store. */
 void decimation_apply_calibration(double b, double k, double sigma_z,
                                   uint8_t cal_valid, uint8_t ref_ok);
 
-/* Шаг 2.4b: сброс калибровки в номинал (B = 0, K = DECIMATION_K_NOM, sigma_z = 0) */
+/* Сброс калибровки в номинал (B = 0, K = DECIMATION_K_NOM, sigma_z = 0) */
 void decimation_reset_calibration(void);
+
+/* Действующее образцовое напряжение: v_cal_uv (мкВ) и V_cal_eff после делителя R17/Rc */
+uint32_t decimation_v_cal_uv(void);
+double decimation_v_cal_eff(void);
+/* 0 = принято, 1 = отклонено (0 или > CAL_V_CAL_UV_MAX). Значение передаётся в cal_store. */
+uint8_t decimation_set_v_cal_uv(uint32_t v_cal_uv);
 
 /* 0 = запущено, 1 = занято (уже выполняется калибровка) */
 uint8_t decimation_start_auto_zero(void);
 
-/* 0 = запущено, 1 = занято, v_cal == 0 или базовая линия ещё не задана (нужен Auto-Zero).
-   Временно устанавливает окно N = 320, после завершения восстанавливает прежнее окно. */
-uint8_t decimation_start_ref_check(double v_cal);
+/* Ручной REF-CHECK: 4 окна N = 320, принятый K -> журнал Flash + зеркало Backup SRAM.
+   0 = запущено, 1 = занято или базовая линия ещё не задана (нужен Auto-Zero). */
+uint8_t decimation_start_ref_check(void);
 
-/* Неблокирующий шаг: потребление кольца, FSM Auto-Zero / REF-CHECK. Главный цикл,
+/* Фоновый REF-CHECK: 1 окно N = 80 (100 мс), K -> только DTCM + зеркало Backup SRAM. */
+uint8_t decimation_start_ref_check_quick(void);
+
+/* Сохранить текущее состояние калибровки {B, K, sigma_z, v_cal_uv} в журнал Flash
+   и зеркало Backup SRAM (пункт меню SET VREF). 0 = сохранено, 1 = ошибка записи. */
+uint8_t decimation_save_calibration(void);
+
+/* Неблокирующий шаг: потребление кольца, FSM реле / Auto-Zero / REF-CHECK. Главный цикл,
    вызывать часто (на каждом проходе). */
 void decimation_run(void);
 

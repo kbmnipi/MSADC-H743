@@ -54,6 +54,7 @@
 
 _Static_assert(sizeof(cal_record_t) == CAL_RECORD_SIZE, "cal_record_t must be 64 bytes");
 _Static_assert(offsetof(cal_record_t, crc32) == 44U, "crc32 must sit at offset 44");
+_Static_assert(offsetof(cal_record_t, v_cal_uv) == 12U, "v_cal_uv must sit in the aligned insertion at offset 12");
 _Static_assert(CAL_FLASH_MAX_RECORDS == 2048U, "sector must hold 2048 records");
 
 /* Символы ld/stm32h743vit6_msadc.ld. Абсолютные линкер-символы объявлены массивами
@@ -85,6 +86,8 @@ static cal_store_stats_t s_stats __attribute__((section(".dtcm_bss")));
 static cal_record_t s_last __attribute__((section(".dtcm_bss")));
 static uint8_t s_have_record __attribute__((section(".dtcm_bss")));
 static uint8_t s_valid __attribute__((section(".dtcm_bss")));
+/* Действующее образцовое напряжение (мкВ), которым штампуется каждая новая запись. */
+static uint32_t s_v_cal_uv __attribute__((section(".dtcm_bss")));
 
 /*
  * CRC-32 IEEE 802.3: отражённый, полином 0xEDB88320, init 0xFFFFFFFF,
@@ -140,15 +143,41 @@ static uint8_t flags_apply(uint32_t flags)
 static void build_record(cal_record_t *rec, uint32_t seq, double b, double k,
                          double sigma_z, uint32_t flags)
 {
-    memset(rec, 0, sizeof(*rec)); /* reserved0 и reserved[4] гарантированно 0 */
+    memset(rec, 0, sizeof(*rec)); /* v_cal_uv ниже, reserved[4] — гарантированно 0 */
     rec->magic = CAL_MAGIC;
     rec->version = CAL_VERSION;
     rec->seq = seq;
+    rec->v_cal_uv = s_v_cal_uv;
     rec->b = b;
     rec->k = k;
     rec->sigma_z = sigma_z;
     rec->flags = flags;
     rec->crc32 = record_crc(rec);
+}
+
+/* Образцовое напряжение из записи. Записи Шага 2.4 держали здесь 0 (резерв),
+   стёртое поле читается как 0xFFFFFFFF -> в обоих случаях возвращается номинал. */
+uint32_t cal_record_v_cal_uv(const cal_record_t *rec)
+{
+    if ((rec == NULL) || (rec->v_cal_uv == 0UL) || (rec->v_cal_uv == 0xFFFFFFFFUL) ||
+        (rec->v_cal_uv > CAL_V_CAL_UV_MAX)) {
+        return CAL_V_CAL_UV_DEFAULT;
+    }
+    return rec->v_cal_uv;
+}
+
+uint32_t cal_store_v_cal_uv(void)
+{
+    return s_v_cal_uv;
+}
+
+uint8_t cal_store_set_v_cal_uv(uint32_t v_cal_uv)
+{
+    if ((v_cal_uv == 0UL) || (v_cal_uv > CAL_V_CAL_UV_MAX)) {
+        return 1U;
+    }
+    s_v_cal_uv = v_cal_uv;
+    return 0U;
 }
 
 /* Пословное чтение 64 байт по абсолютному адресу (BKPSRAM или Flash). Чтение через
@@ -234,6 +263,7 @@ uint32_t cal_store_init(void)
     memset(&best, 0, sizeof(best));
     s_have_record = 0U;
     s_valid = 0U;
+    s_v_cal_uv = CAL_V_CAL_UV_DEFAULT;
 
     /* Анти-галлюцинация по адресам: линкер-символы обязаны совпасть с константами
        cal_store.h, область .backup_sram обязана покрывать запись и содержать зеркало,
@@ -283,6 +313,8 @@ uint32_t cal_store_init(void)
         /* d) значение берётся из зеркала Backup SRAM (оно уже в BKPSRAM, повторно не
            пишем); seq — максимум из зеркала и журнала, чтобы следующий seq был монотонен */
         s_last = mirror;
+        s_v_cal_uv = cal_record_v_cal_uv(&mirror);
+        s_last.v_cal_uv = s_v_cal_uv;
         s_have_record = 1U;
         s_valid = flags_apply(mirror.flags);
         s_stats.source = CAL_SRC_BKPRAM;
@@ -293,11 +325,13 @@ uint32_t cal_store_init(void)
     if (have_flash != 0U) {
         /* f) найдена валидная flash-запись: восстанавливаем её и отражаем в зеркало */
         s_last = best;
+        s_v_cal_uv = cal_record_v_cal_uv(&best);
+        s_last.v_cal_uv = s_v_cal_uv;
         s_have_record = 1U;
         s_valid = flags_apply(best.flags);
         s_stats.last_seq = best.seq;
         s_stats.source = CAL_SRC_FLASH;
-        (void)write_bkpram(&best);
+        (void)write_bkpram(&s_last);
     } else {
         /* g) годной записи нет: seq = максимальный seq валидной flash-записи (0) */
         s_stats.source = CAL_SRC_NONE;
