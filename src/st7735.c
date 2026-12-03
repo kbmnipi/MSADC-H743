@@ -8,7 +8,8 @@
  *
  * ШИНА. SPI4 выбрана потому, что её AF5-пины (SCK=PE12, MOSI=PE14) совпадают
  * с гребёнкой экрана; PE11 (ниша SPI4_NSS) и PE13 (ниша SPI4_MISO) работают
- * обычными выходами CS и DC. Режим master TX-only (CFG2.COMM=0b10) — MISO
+ * обычными выходами CS и DC. Режим master SIMPLEX_TX (CFG2.COMM=0b01 — по
+ * LL/HAL это transmit-only; 0b10 — receive-only) — MISO
  * экраном не возвращается, RX-тракт SPI4 не участвует. Ядро D2PCLK2 = 120 МГц,
  * MBR=/16 -> SCK 7.5 МГц (Mode 0: CPOL=CPHA=0 после сброса CFG2). SPI1 (ПЛИС)
  * не затрагивается: этот модуль не содержит ISR и работает только из main loop.
@@ -231,6 +232,7 @@ static uint16_t s_fb[ST7735_HEIGHT * ST7735_WIDTH]
 static uint32_t s_dirty[(ST7735_HEIGHT + 31U) / 32U] __attribute__((aligned(4)));
 static uint32_t s_flush_row;
 static uint32_t s_errors;
+static uint32_t s_cfg_retries;
 static uint8_t s_ready;
 
 /* Ожидание условия SR с защитой от зависания (ошибка учитывается s_errors). */
@@ -245,15 +247,22 @@ static uint8_t lcd_wait_sr(uint32_t flag, uint32_t cycles)
     return 0U;
 }
 
+/* Очистка флагов SR перед каждой транзакцией и при отказе (RM0433: обработка
+   MODF = снять MODFC и перезапустить SPE 0->1 — каждый наш кадр и так циклится SPE) */
+#define LCD_IFCR_CLEAR (SPI_IFCR_EOTC | SPI_IFCR_TXTFC | SPI_IFCR_SUSPC | \
+                        SPI_IFCR_OVRC | SPI_IFCR_MODFC | SPI_IFCR_TIFREC | SPI_IFCR_UDRC)
+
 /* Одна транзакция TX: TSIZE=len, SPE, первый байт, CSTART, pump, EOT, SPE=0. */
 static uint8_t lcd_xfer(const uint8_t *data, uint32_t len)
 {
     uint32_t i;
 
     SPI4->CR2 = len & SPI_CR2_TSIZE_Msk;
+    SPI4->IFCR = LCD_IFCR_CLEAR;
     SET_BIT(SPI4->CR1, SPI_CR1_SPE);
     if (lcd_wait_sr(SPI_SR_TXP, 20000UL) != 0U) {
         CLEAR_BIT(SPI4->CR1, SPI_CR1_SPE);
+        SPI4->IFCR = LCD_IFCR_CLEAR;
         return 1U;
     }
     *((__IO uint8_t *)&SPI4->TXDR) = data[0];
@@ -262,15 +271,17 @@ static uint8_t lcd_xfer(const uint8_t *data, uint32_t len)
     for (i = 1U; i < len; i++) {
         if (lcd_wait_sr(SPI_SR_TXP, 2048UL) != 0U) {
             CLEAR_BIT(SPI4->CR1, SPI_CR1_SPE);
+            SPI4->IFCR = LCD_IFCR_CLEAR;
             return 1U;
         }
         *((__IO uint8_t *)&SPI4->TXDR) = data[i];
     }
     if (lcd_wait_sr(SPI_SR_EOT, 20000UL) != 0U) {
         CLEAR_BIT(SPI4->CR1, SPI_CR1_SPE);
+        SPI4->IFCR = LCD_IFCR_CLEAR;
         return 1U;
     }
-    SPI4->IFCR = SPI_IFCR_EOTC | SPI_IFCR_TXTFC;
+    SPI4->IFCR = LCD_IFCR_CLEAR;
     CLEAR_BIT(SPI4->CR1, SPI_CR1_SPE);
     return 0U;
 }
@@ -311,9 +322,11 @@ static void lcd_write_row(uint16_t y)
     LCD_DC_HIGH();
 
     SPI4->CR2 = (ST7735_WIDTH * 2U) & SPI_CR2_TSIZE_Msk;
+    SPI4->IFCR = LCD_IFCR_CLEAR;
     SET_BIT(SPI4->CR1, SPI_CR1_SPE);
     if (lcd_wait_sr(SPI_SR_TXP, 20000UL) != 0U) {
         CLEAR_BIT(SPI4->CR1, SPI_CR1_SPE);
+        SPI4->IFCR = LCD_IFCR_CLEAR;
         LCD_CS_HIGH();
         s_errors++;
         return;
@@ -325,6 +338,7 @@ static void lcd_write_row(uint16_t y)
     for (j = 1U; j < ST7735_WIDTH; j++) {
         if (lcd_wait_sr(SPI_SR_TXP, 2048UL) != 0U) {
             CLEAR_BIT(SPI4->CR1, SPI_CR1_SPE);
+            SPI4->IFCR = LCD_IFCR_CLEAR;
             LCD_CS_HIGH();
             s_errors++;
             return;
@@ -334,6 +348,7 @@ static void lcd_write_row(uint16_t y)
         while ((SPI4->SR & SPI_SR_TXP) == 0UL) {
             if (--guard == 0UL) {
                 CLEAR_BIT(SPI4->CR1, SPI_CR1_SPE);
+                SPI4->IFCR = LCD_IFCR_CLEAR;
                 LCD_CS_HIGH();
                 s_errors++;
                 return;
@@ -343,10 +358,11 @@ static void lcd_write_row(uint16_t y)
     }
     if (lcd_wait_sr(SPI_SR_EOT, 40000UL) != 0U) {
         CLEAR_BIT(SPI4->CR1, SPI_CR1_SPE);
+        SPI4->IFCR = LCD_IFCR_CLEAR;
         LCD_CS_HIGH();
         return;
     }
-    SPI4->IFCR = SPI_IFCR_EOTC | SPI_IFCR_TXTFC;
+    SPI4->IFCR = LCD_IFCR_CLEAR;
     CLEAR_BIT(SPI4->CR1, SPI_CR1_SPE);
     LCD_CS_HIGH();
 }
@@ -407,8 +423,10 @@ uint8_t st7735_init(void)
 {
     GPIO_InitTypeDef init = {0};
     RCC_PeriphCLKInitTypeDef periph = {0};
+    uint32_t cfg2;
 
     s_errors = 0UL;
+    s_cfg_retries = 0UL;
     s_ready = 0U;
     s_flush_row = 0UL;
 
@@ -439,6 +457,7 @@ uint8_t st7735_init(void)
         return (uint8_t)s_errors;
     }
     __HAL_RCC_SPI4_CLK_ENABLE();
+    __DSB(); /* периферийный мост должен взять тактирование до первой записи CFG */
 
     init.Pin = LCD_SCK_PIN | LCD_SDA_PIN;
     init.Mode = GPIO_MODE_AF_PP;
@@ -448,11 +467,30 @@ uint8_t st7735_init(void)
     HAL_GPIO_Init(LCD_PORT, &init);
 
     /* CFG1: 8-битные кадры (DSIZE=0b0111), порог TXFIFO 1 данные, MBR /16.
-       CFG2: COMM=0b10 master TX-only, MASTER, MSB first, Mode 0 (CPOL=CPHA=0). */
+       CFG2: MASTER, COMM=0b01 SIMPLEX_TX (stm32h7xx_ll_spi.h: LL_SPI_SIMPLEX_TX=
+       SPI_CFG2_COMM_0; 0b10 — это SIMPLEX_RX, не transmit!), SSM=1 (управление
+       CS программно, как SPI_NSS_SOFT у HAL: аппаратный NSS/SPI4.NSS-вход не
+       участвует, иначе мастер с NSS=0 сразу выставляет MODF), MSB first,
+       Mode 0 (CPOL=CPHA=0). CR1.SSI=1 — внутренний SS активный (требование
+       SSM-мастеров). Первая после тактирования запись CFG2 на этой плате
+       терялась (проверено вживую): после записи выполняется контрольное
+       чтение; расхождение считается самовосстанавливающимся событием —
+       повторная запись + счётчик st7735_cfg_retries(), в сбой инициализации
+       оно не превращается; повторное расхождение = реальная ошибка s_errors. */
     SPI4->CFG1 = (0x07UL << SPI_CFG1_DSIZE_Pos) | (0x00UL << SPI_CFG1_FTHLV_Pos)
                | LCD_SPI4_PRESCALER;
-    SPI4->CFG2 = SPI_CFG2_MASTER | SPI_CFG2_COMM_1;
-    SPI4->CR1 = 0UL;
+    cfg2 = SPI_CFG2_MASTER | SPI_CFG2_COMM_0 | SPI_CFG2_SSM;
+    SPI4->CFG2 = cfg2;
+    __DSB();
+    if ((SPI4->CFG2 & (SPI_CFG2_MASTER | SPI_CFG2_COMM | SPI_CFG2_SSM)) != cfg2) {
+        s_cfg_retries++;
+        SPI4->CFG2 = cfg2;
+        __DSB();
+        if ((SPI4->CFG2 & (SPI_CFG2_MASTER | SPI_CFG2_COMM | SPI_CFG2_SSM)) != cfg2) {
+            s_errors++;
+        }
+    }
+    SPI4->CR1 = SPI_CR1_SSI;
     SPI4->CR2 = 0UL;
 
     lcd_display_init(s_init_r1);
@@ -555,4 +593,9 @@ void st7735_flush_step(void)
 uint32_t st7735_errors(void)
 {
     return s_errors;
+}
+
+uint32_t st7735_cfg_retries(void)
+{
+    return s_cfg_retries;
 }

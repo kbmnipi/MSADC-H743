@@ -539,8 +539,9 @@ static void msadc_ui_draw(const decimation_status_t *st, const spi_comm_stats_t 
     snprintf(line, sizeof(line), "DG=%02lX ST=%02lX",
              (unsigned long)f->diag_byte, (unsigned long)f->status_byte);
     st7735_text(1U, 100U, line, 1U, ST7735_WHITE, ST7735_BLACK);
-    snprintf(line, sizeof(line), "E:%lu/%lu",
-             (unsigned long)st7735_errors(), (unsigned long)iwdg_errors());
+    snprintf(line, sizeof(line), "E:%lu/%lu/%lu",
+             (unsigned long)st7735_errors(), (unsigned long)iwdg_errors(),
+             (unsigned long)st7735_cfg_retries());
     st7735_text(1U, 112U, line, 1U, ST7735_WHITE, ST7735_BLACK);
 }
 
