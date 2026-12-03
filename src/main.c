@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,6 +10,10 @@
 #include "decimation.h"
 
 #include "cal_store.h"
+
+#include "st7735.h"
+
+#include "iwdg.h"
 
 #define MSADC_AD7_PIN GPIO_PIN_0
 #define MSADC_AD7_PORT GPIOD
@@ -215,12 +220,17 @@ static void msadc_print_banner(void)
 {
     char line[96];
     int len;
+    uint8_t iwdg_rst;
+
+    iwdg_rst = (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDG1RST) != 0UL) ? 1U : 0U;
+    __HAL_RCC_CLEAR_RESET_FLAGS();
 
     len = snprintf(line, sizeof(line),
-                   "MSADC-H743 SYS=%lu HCLK=%lu PCLK1=%lu\r\n",
+                   "MSADC-H743 SYS=%lu HCLK=%lu PCLK1=%lu RST=%s\r\n",
                    (unsigned long)HAL_RCC_GetSysClockFreq(),
                    (unsigned long)HAL_RCC_GetHCLKFreq(),
-                   (unsigned long)HAL_RCC_GetPCLK1Freq());
+                   (unsigned long)HAL_RCC_GetPCLK1Freq(),
+                   (iwdg_rst != 0U) ? "IWDG" : "PWR");
     if (len < 0) {
         Error_Handler();
         return;
@@ -433,6 +443,107 @@ static void msadc_print_calstore(void)
     msadc_uart_write(line);
 }
 
+/* UI ST7735 (Шаг 2.5a): полный перерисов текста раз в MSADC_UI_PERIOD_MS,
+   строки кадра выгружаются ступенчато (st7735_flush_step) каждым проходом
+   главного цикла. Форматирование — только целыми ("%f" в newlib-nano недоступен). */
+#define MSADC_UI_PERIOD_MS 250U
+
+/* Крупное U_out: |U| >= 1 В -> "I.FFF" (единица "V"), иначе "I.F" в мВ ("mV") */
+static void msadc_fmt_value(double u, char *out, uint32_t n, const char **unit)
+{
+    double au = fabs(u);
+    long ip;
+    long fp;
+
+    if (au >= 1.0) {
+        long mv1000 = lround(u * 1000.0);
+        ip = mv1000 / 1000;
+        fp = mv1000 % 1000;
+        if (fp < 0L) {
+            fp = -fp;
+        }
+        snprintf(out, n, "%ld.%03ld", ip, fp);
+        *unit = "V";
+    } else {
+        long mv10 = lround(u * 10000.0);
+        ip = mv10 / 10;
+        fp = mv10 % 10;
+        if (fp < 0L) {
+            fp = -fp;
+        }
+        snprintf(out, n, "%ld.%ld", ip, fp);
+        *unit = "mV";
+    }
+}
+
+static void msadc_ui_draw(const decimation_status_t *st, const spi_comm_stats_t *f)
+{
+    char line[40];
+    char value[24];
+    const char *unit;
+    const char *mode;
+    uint8_t scale = 3U;
+    uint16_t x;
+    uint16_t len;
+
+    /* Строка статуса: N, режим/состояние, CAL, SATURATION_FAULT */
+    mode = (st->az_active != 0U) ? "AZ" : ((st->ref_active != 0U) ? "REF" : "WIN");
+    snprintf(line, sizeof(line), "N=%u %s %s%s",
+             (unsigned)st->n, mode,
+             (st->cal_valid != 0U) ? "CAL" : "---",
+             ((f->status_byte & SPI_COMM_STATUS_SAT_FAULT) != 0U) ? " FLT" : "");
+    st7735_text(1U, 1U, line, 1U,
+                ((f->status_byte & SPI_COMM_STATUS_SAT_FAULT) != 0U) ? ST7735_RED : ST7735_WHITE,
+                ST7735_BLACK);
+
+    /* Крупное текущее U_out (автовыбор мВ/В) + единица под ним */
+    msadc_fmt_value(st->u_out, value, sizeof(value), &unit);
+    len = (uint16_t)strlen(value);
+    if (len > 7U) {
+        scale = 2U;
+    }
+    x = (uint16_t)((ST7735_WIDTH + 1U - (uint32_t)len * 6U * scale) / 2U);
+    st7735_text(x, 20U, value, scale,
+                (st->az_active != 0U) ? ST7735_CYAN
+                : ((st->ref_active != 0U) ? ST7735_YELLOW : ST7735_WHITE),
+                ST7735_BLACK);
+    len = (uint16_t)strlen(unit);
+    x = (uint16_t)((ST7735_WIDTH + 1U - (uint32_t)len * 12U) / 2U);
+    st7735_text(x, 44U, unit, 2U, ST7735_WHITE, ST7735_BLACK);
+
+    /* Параметры: B (код), K (мкВ/код), sigma_z (DIAG K: EDGES-биты DIAG-байта) */
+    {
+        long b10 = lround(st->b * 10.0);
+        long k10 = lround(st->k * 1.0e7);
+        long s10 = lround(st->sigma_z * 10.0);
+        long bf = b10 % 10;
+        long kf = k10 % 10;
+        long sf = s10 % 10;
+
+        if (bf < 0L) {
+            bf = -bf;
+        }
+        if (kf < 0L) {
+            kf = -kf;
+        }
+        if (sf < 0L) {
+            sf = -sf;
+        }
+        snprintf(line, sizeof(line), "B=%ld.%ldc", b10 / 10, bf);
+        st7735_text(1U, 64U, line, 1U, ST7735_WHITE, ST7735_BLACK);
+        snprintf(line, sizeof(line), "K=%ld.%lduV", k10 / 10, kf);
+        st7735_text(1U, 76U, line, 1U, ST7735_WHITE, ST7735_BLACK);
+        snprintf(line, sizeof(line), "S=%ld.%ldc", s10 / 10, sf);
+        st7735_text(1U, 88U, line, 1U, ST7735_WHITE, ST7735_BLACK);
+    }
+    snprintf(line, sizeof(line), "DG=%02lX ST=%02lX",
+             (unsigned long)f->diag_byte, (unsigned long)f->status_byte);
+    st7735_text(1U, 100U, line, 1U, ST7735_WHITE, ST7735_BLACK);
+    snprintf(line, sizeof(line), "E:%lu/%lu",
+             (unsigned long)st7735_errors(), (unsigned long)iwdg_errors());
+    st7735_text(1U, 112U, line, 1U, ST7735_WHITE, ST7735_BLACK);
+}
+
 /* Короткое нажатие PC13 (< 2 с) = запуск Auto-Zero (проверка на столе) */
 static void msadc_key_scan(uint32_t now)
 {
@@ -475,6 +586,7 @@ int main(void)
 {
     uint32_t led_due;
     uint32_t report_due;
+    uint32_t ui_due;
     uint32_t now;
     cal_source_t cal_src;
     cal_record_t rec;
@@ -508,9 +620,26 @@ int main(void)
     }
     msadc_print_cal_restore(cal_src, &rec, cal_valid);
 
+    /* Аппаратный сторож — до блокирующих инициализаций: отказ дисплея после
+       запуска IWDG уходит в сброс, а не в вечный висяк Error_Handler();
+       задержки st7735_init() (<500 мс между сегментами) кормят сторож из
+       самого модуля (iwdg_refresh в st7735.c) */
+    if (iwdg_init() != 0U) {
+        Error_Handler();
+    }
+
+    /* Дисплей: блокирующая инициализация INITR_GREENTAB (~0.9 с вместе с
+       SWRESET/SLPOUT-задержками) с подкормкой IWDG на каждой задержке;
+       пины PE10..PE14 настраивает сам st7735_init(); чёрный кадр выгрузится
+       ступенчато в первые проходы цикла */
+    if (st7735_init() != 0U) {
+        Error_Handler();
+    }
+
     now = HAL_GetTick();
     led_due = now;
     report_due = now;
+    ui_due = now;
     msadc_wd_due = now;
     msadc_key_change_ms = now;
     msadc_window_print_ms = now;
@@ -561,5 +690,15 @@ int main(void)
         }
 
         msadc_key_scan(now);
+
+        if ((now - ui_due) >= MSADC_UI_PERIOD_MS) {
+            spi_comm_stats_t f;
+
+            ui_due = now;
+            spi_comm_get_stats(&f);
+            msadc_ui_draw(&st, &f);
+        }
+        st7735_flush_step();
+        iwdg_refresh();
     }
 }

@@ -30,7 +30,7 @@
 
 | Сигнал | Пин STM32 | Функция / Параметры | Примечание |
 |---|---|---|---|
-| `ST7735` (внешний TFT `128×160`) | **PE10..PE14** | `LED=PE10`, `CS=PE11`, `SCL/SCK=PE12`, `DC=PE13`, `SDA=PE14` | SPI Mode 0; сброс = `SYS_RESET`; подсветка = `PE10`; профиль `INITR_GREENTAB`/`RGB` для внешнего 1.8" уточнить на Шаге 2.5 |
+| `ST7735` (внешний TFT `128×160`) | **PE10..PE14** | `LED=PE10`, `CS=PE11`, `SCL/SCK=PE12`, `DC=PE13`, `SDA=PE14` | SPI Mode 0 на `SPI4` (`SCK=PE12`/`MOSI=PE14` AF5, `7.5 МГц`; `CS=PE11`, `DC=PE13` — обычные выходы); сброс = `SYS_RESET` (выдержка `>= 150 мс`); подсветка `PE10` активный `LOW`; профиль `INITR_GREENTAB`/`RGB` (окна `CASET 2..129` / `RASET 1..160`, `MADCTL=0xC0` без BGR, `INVOFF`) — принят Шагом 2.5a |
 | `Enter / Confirm` | **PC13** | `GPIO Input` | Штатная кнопка платы, Active HIGH |
 | `Status LED` | **PE3** | `GPIO Output` | Синий светодиод, Active HIGH |
 | `AD7` (Auto-Zero `DA4`) | **PD0** | `GPIO Output` | `LOW` = реле `DA4` замкнуто (`1—1′` на «мекку»). До настройки в Output — уровень `HIGH` |
