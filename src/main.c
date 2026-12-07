@@ -604,14 +604,19 @@ static void msadc_handle_cmd(ui_cmd_t cmd)
 
 static void msadc_key_scan(uint32_t now)
 {
-    char key;
+    keypad_event_t ev;
     ui_cmd_t cmd;
 
     keypad_scan(now);
 
-    while ((key = keypad_get_event()) != 0) {
-        cmd = ui_key(key);
-        snprintf(msadc_line, sizeof(msadc_line), "KEY '%c' cmd=%u menu=%u vref=%u\r\n", key,
+    /* Сырые row/col каждого нажатия — диагностика распиновки шлейфа клавиатуры */
+    while (keypad_pop_event(&ev) == 1U) {
+        snprintf(msadc_line, sizeof(msadc_line), "KEY r=%u c=%u ch='%c'\r\n", (unsigned)ev.row,
+                 (unsigned)ev.col, ev.ch);
+        msadc_uart_write(msadc_line);
+
+        cmd = ui_key(ev.ch);
+        snprintf(msadc_line, sizeof(msadc_line), "UI key='%c' cmd=%u menu=%u vref=%u\r\n", ev.ch,
                  (unsigned)cmd, (unsigned)ui_menu_open(), (unsigned)ui_vref_edit());
         msadc_uart_write(msadc_line);
         msadc_handle_cmd(cmd);

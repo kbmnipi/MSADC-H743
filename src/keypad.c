@@ -1,7 +1,10 @@
 /*
- * keypad.c — Шаг 2.5b: клавиатура 4x4 (PC0..PC3 / PB0, PB1, PC4, PC5).
+ * keypad.c — Шаг 2.5b/2.5c: клавиатура 4x4 (PC0..PC3 / PB0, PB1, PC4, PC5).
  *
  * Канон API и раскладки — src/keypad.h; пины — docs/HARDWARE_CONNECTIONS.md 2.
+ * Шаг 2.5c: вместе с кодом клавиши событие несёт сырые индексы матрицы (row 0..3 =
+ * PC0..PC3, col 0..3 = PB0/PB1/PC4/PC5) — главный цикл печатает их в USART3 для
+ * проверки фактической распиновки шлейфа.
  *
  * МЕТОД. Строки — выходы push-pull, в покое все HIGH; колонки — входы с внутренним
  * pull-up. Для сканирования одна строка кратковременно замывается в LOW: если
@@ -21,6 +24,8 @@
 #include "keypad.h"
 
 #include "stm32h7xx_hal.h"
+
+#include <stddef.h>
 
 #define KP_ROW_PORT GPIOC
 #define KP_ROW_MASK (GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3)
@@ -50,6 +55,8 @@ static uint32_t s_errors;
 static uint8_t s_inited;
 
 static char s_evt[KEYPAD_EVT_SIZE];
+static uint8_t s_evt_row[KEYPAD_EVT_SIZE];
+static uint8_t s_evt_col[KEYPAD_EVT_SIZE];
 static uint8_t s_evt_w;
 static uint8_t s_evt_r;
 static uint8_t s_evt_n;
@@ -87,9 +94,10 @@ static uint8_t kp_read_cols(void)
 }
 
 /* Одна строка в LOW -> карта нажатий -> строка обратно в HIGH.
-   *count — сколько клавиш обнаружено суммарно (0, 1, >1), возвращается код
-   единственной клавиши или 0. */
-static char kp_scan_row(uint8_t row, uint8_t *count)
+   *count — сколько клавиш обнаружено суммарно (0, 1, >1); *col — номер колонки
+   (0..3) последней обнаруженной на этой строке клавиши (без изменения, если
+   клавиш нет). Возвращается код единственной клавиши или 0. */
+static char kp_scan_row(uint8_t row, uint8_t *count, uint8_t *col)
 {
     uint8_t m;
     uint8_t bit;
@@ -104,22 +112,29 @@ static char kp_scan_row(uint8_t row, uint8_t *count)
         if ((m & (uint8_t)(1U << bit)) != 0U) {
             (*count)++;
             key = s_map[row][bit];
+            *col = bit;
         }
     }
     return key;
 }
 
-static char kp_scan_matrix(uint8_t *ambiguous)
+static char kp_scan_matrix(uint8_t *ambiguous, uint8_t *row_out, uint8_t *col_out)
 {
     uint8_t count = 0U;
+    uint8_t col = 0U;
     char key = 0;
     uint8_t row;
 
+    *row_out = 0xFFU;
+    *col_out = 0xFFU;
+
     for (row = 0U; row < 4U; row++) {
-        char k = kp_scan_row(row, &count);
+        char k = kp_scan_row(row, &count, &col);
 
         if (k != 0) {
             key = k;
+            *row_out = row;
+            *col_out = col;
         }
     }
 
@@ -127,13 +142,15 @@ static char kp_scan_matrix(uint8_t *ambiguous)
     return (count == 1U) ? key : 0;
 }
 
-static void kp_push_event(char key)
+static void kp_push_event(char key, uint8_t row, uint8_t col)
 {
     if (s_evt_n >= KEYPAD_EVT_SIZE) {
         s_errors++; /* кольцо событий переполнено: нажатие не потеряется молча */
         return;
     }
     s_evt[s_evt_w] = key;
+    s_evt_row[s_evt_w] = row;
+    s_evt_col[s_evt_w] = col;
     s_evt_w = (uint8_t)((s_evt_w + 1U) % KEYPAD_EVT_SIZE);
     s_evt_n++;
 }
@@ -188,6 +205,8 @@ uint8_t keypad_init(void)
 void keypad_scan(uint32_t now)
 {
     uint8_t ambiguous = 0U;
+    uint8_t row = 0xFFU;
+    uint8_t col = 0xFFU;
     char raw;
 
     if (s_inited == 0U) {
@@ -199,7 +218,7 @@ void keypad_scan(uint32_t now)
     }
     s_last_scan_ms = now;
 
-    raw = kp_scan_matrix(&ambiguous);
+    raw = kp_scan_matrix(&ambiguous, &row, &col);
     if (ambiguous != 0U) {
         s_ambiguous++;
         raw = 0;
@@ -217,7 +236,7 @@ void keypad_scan(uint32_t now)
             if (s_key != 0) {
                 s_press_ms = s_change_ms;
                 s_events++;
-                kp_push_event(s_key);
+                kp_push_event(s_key, row, col);
             }
         }
     }
@@ -241,17 +260,17 @@ uint32_t keypad_hold_ms(uint32_t now)
     return now - s_press_ms;
 }
 
-char keypad_get_event(void)
+uint8_t keypad_pop_event(keypad_event_t *out)
 {
-    char key;
-
-    if (s_evt_n == 0U) {
-        return 0;
+    if (out == NULL || s_evt_n == 0U) {
+        return 0U;
     }
-    key = s_evt[s_evt_r];
+    out->ch = s_evt[s_evt_r];
+    out->row = s_evt_row[s_evt_r];
+    out->col = s_evt_col[s_evt_r];
     s_evt_r = (uint8_t)((s_evt_r + 1U) % KEYPAD_EVT_SIZE);
     s_evt_n--;
-    return key;
+    return 1U;
 }
 
 uint32_t keypad_events(void)

@@ -19,8 +19,8 @@
  * Отсчёты break/settle/возврата в измерение отбрасываются (settled_discarded).
  *
  * V_cal (Шаг 2.5b): образцовое напряжение берётся из cal_store (v_cal_uv, мкВ,
- * U_ион на входе DA9) и пересчитывается с учётом делителя R17 = 2 кОм / Rc = R39
- * = 75 кОм: V_cal_eff = (v_cal_uv * 1e-6) * (75.0 / 77.0).
+ * U_ион на входе DA9) и пересчитывается с учётом делителя R17 = 1.0000 кОм
+ * (Vishay Z201T) / Rc = R39 = 75 кОм: V_cal_eff = (v_cal_uv * 1e-6) * (75.0 / 76.0).
  */
 #ifndef DECIMATION_H
 #define DECIMATION_H
@@ -33,10 +33,12 @@
 /* K_v,nom = Uop * Rc / (Rop * T_ticks) = 7 * 75 / (20 * 125000) = 210 мкВ/код */
 #define DECIMATION_K_NOM 210.0e-6
 
-/* Делитель инжекции REF-CHECK: R17 = 2 кОм (DA9) последовательно с Rc = R39 = 75 кОм */
-#define DECIMATION_R17_DIVIDER (75.0 / 77.0)
+/* Делитель инжекции REF-CHECK: R17 = 1.0000 кОм (Vishay Z201T, DA9)
+   последовательно с Rc = R39 = 75 кОм */
+#define DECIMATION_R17_DIVIDER (75.0 / 76.0)
 
-/* Номинал V_cal_eff: U_ион = 7.0 В (CAL_V_CAL_UV_DEFAULT) -> 7 * 75 / 77 = 6.818 В */
+/* Номинал V_cal_eff: U_ион = 7.0 В (CAL_V_CAL_UV_DEFAULT)
+   -> 7 * 75 / 76 = 6.907894... В (6.9079 В) */
 #define DECIMATION_V_CAL_EFF (7.0 * DECIMATION_R17_DIVIDER)
 
 /* Auto-Zero: M = 80 отсчётов (кратно 80 -> точное подавление 50 и 60 Гц),

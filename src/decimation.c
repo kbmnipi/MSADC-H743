@@ -12,7 +12,8 @@
  *   B += (z_k - B) / 20                       (EMA; первый запуск задаёт B = z_0)
  *   W = N / FORS_RATE                         (FORS_RATE = DECIMATION_FORS_RATE_HZ = 800)
  *   sigma_z = sqrt(var(z_k)),  K = V_cal_eff / (C_avg_ref - B)
- *   V_cal_eff = (v_cal_uv * 1e-6) * (75.0 / 77.0)   (R17 = 2 кОм, Rc = R39 = 75 кОм)
+ *   V_cal_eff = (v_cal_uv * 1e-6) * (75.0 / 76.0)   (R17 = 1.0000 кОм Vishay Z201T,
+ *                                                     Rc = R39 = 75 кОм)
  *
  * РЕЛЕ (Шаг 2.5b). Пины DA3/DA4/DA9 принадлежат модулю relays.c; дециматор только
  * запрашивает целевой режим и ждёт relays_ready(). relays.c реализует
