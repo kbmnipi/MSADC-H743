@@ -24,7 +24,8 @@ module top (
     // ---- Analog front end (AFE) ----
     input  logic COMP_IN,     // AD8561ANZ comparator output (async, single-ended)
     output logic FORS_OUT,    // 800 Hz square, 3.3 V CMOS -> DA17 FORS (X1.1:29)
-    output logic CONT_OUT,    // 3.3 V CMOS -> DA18 CONT (X1.1:30), synced COMP
+    output logic CONT_OUT,    // 3.3 V CMOS -> DA18 CONT (X1.1:30) = ~comp_s,
+                              // ACTIVE LOW closes DA18 on +Uop (negative feedback)
 
     // ---- STM32H743 link (docs/HARDWARE_CONNECTIONS.md §1) ----
     output logic RDY,         // -> PA1 / EXTI1 : 512-tick (5.12 us) stretched pulse
@@ -150,8 +151,19 @@ module top (
     // ========================================================================
     // 5. Output pads
     // ========================================================================
+    // CONT_OUT = ~comp_s (Step 2.5c). The loop needs the INVERTED copy of the
+    // synchronized comparator: DA16.1 integrator is inverting, DA20 feeds its
+    // output into the comparator's inverting input (DA20 pin 3), and DA18 (ADG419,
+    // pin 6 = IN from CONT_OUT, pin 2 = S1 = -Uop, pin 8 = S2 = +Uop) closes the
+    // +Uop / negative-feedback chain when CONT_OUT is ACTIVE LOW. With CONT_OUT =
+    // comp_s the loop becomes positive feedback: the comparator latches HIGH, C
+    // sticks at +124999 (|C| > 120000 -> sat_fault) - exactly what the Step 2.5c
+    // bench log showed (ST = 0x06, C = 124999, SIG = 0). updown_counter keeps
+    // counting on comp_s, so the signs of C and K flip with this fix (docs/02 1.2).
+    // The pad is driven straight from the comp_s flip-flop, so CONT_OUT stays
+    // registered and no extra logic enters the signal path.
     assign FORS_OUT  = fors_w;
-    assign CONT_OUT  = comp_s;
+    assign CONT_OUT  = ~comp_s;
     assign RDY       = rdy_val;
 
 endmodule

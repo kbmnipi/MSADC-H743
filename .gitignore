@@ -29,3 +29,5 @@ greybox_tmp/
 qmegawiz_errors_log.txt
 .cnxerr
 *.cnx
+
+fpga/sim/modelsim.ini
