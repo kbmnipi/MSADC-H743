@@ -183,7 +183,10 @@ static void finish_window(void)
     }
 }
 
-/* K = V_cal_eff / (C_avg_ref - B); принимается только в допуске +/-2 % от номинала.
+/* K = V_cal_eff / (C_avg_ref - B); знак K задаёт знаменатель: при CONT_OUT = ~comp_s
+   рабочий полупериод даёт обратный знак счёта, поэтому K может быть отрицательным.
+   В допуск +/-2 % попадает |K| против номинала, сам K принимается со своим знаком
+   (Шаг 2.5d, WARN-1).
    Ручной REF-CHECK: принятый K -> журнал Flash + зеркало Backup SRAM.
    Фоновый REF-CHECK: только DTCM + зеркало Backup SRAM, без записей во Flash. */
 static void finish_ref_check(void)
@@ -197,12 +200,13 @@ static void finish_ref_check(void)
         s_state.errors++; /* знаменатель вырожден (V_cal близок к B): K не обновлять */
     } else {
         double k_meas = s_state.v_cal / denom;
+        double k_abs = (k_meas < 0.0) ? -k_meas : k_meas;
 
         s_state.k_meas = k_meas;
-        s_state.ref_ok = (fabs(k_meas - DECIMATION_K_NOM) <=
+        s_state.ref_ok = (fabs(k_abs - DECIMATION_K_NOM) <=
                           DECIMATION_REF_TOLERANCE * DECIMATION_K_NOM) ? 1U : 0U;
         if (s_state.ref_ok == 1U) {
-            s_state.k = k_meas;
+            s_state.k = k_meas; /* принят со знаком измеренного K */
         }
     }
 
@@ -351,7 +355,9 @@ void decimation_apply_calibration(double b, double k, double sigma_z,
                                   uint8_t cal_valid, uint8_t ref_ok)
 {
     s_state.b = b;
-    if (k > 0.0) {
+    /* K принимается ненулевым любым по знаку: знак задаёт направление счёта
+       (CONT_OUT = ~comp_s, Шаг 2.5d). Ноль и нечисловые значения — в номинал. */
+    if ((k != 0.0) && isfinite(k)) {
         s_state.k = k;
     } else {
         s_state.k = DECIMATION_K_NOM;

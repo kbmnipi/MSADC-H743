@@ -30,7 +30,9 @@
 /* Поток отсчётов: 800 Гц @ ядро ПЛИС 100 МГц (400 Гц на заглушке 50 МГц). */
 #define DECIMATION_FORS_RATE_HZ 800U
 
-/* K_v,nom = Uop * Rc / (Rop * T_ticks) = 7 * 75 / (20 * 125000) = 210 мкВ/код */
+/* K_v,nom = Uop * Rc / (Rop * T_ticks) = 7 * 75 / (20 * 125000) = 210 мкВ/код.
+   Номинал положительный; измеренный K может быть отрицательным (знак закреплён
+   инверсией CONT_OUT = ~comp_s, docs/03 2.1) — допуск проверяется по |K|. */
 #define DECIMATION_K_NOM 210.0e-6
 
 /* Делитель инжекции REF-CHECK: R17 = 1.0000 кОм (Vishay Z201T, DA9)
@@ -48,8 +50,8 @@
 #define DECIMATION_AZ_SETTLE_MS 100U
 #define DECIMATION_AZ_EMA_DIVISOR 20.0
 
-/* Ручной REF-CHECK: 4 окна N = 320 при заданном V_cal, допуск K = +/-2 % от номинала,
-   принятый K записывается в журнал Flash. */
+/* Ручной REF-CHECK: 4 окна N = 320 при заданном V_cal, допуск |K| = +/-2 % от номинала,
+   принятый K (со знаком измерения) записывается в журнал Flash. */
 #define DECIMATION_REF_WINDOWS 4U
 #define DECIMATION_REF_N 320U
 #define DECIMATION_REF_TOLERANCE 0.02
@@ -86,14 +88,14 @@ typedef struct {
     double c_avg;             /* C_avg_N последнего завершённого окна, коды */
     double u_out;             /* U_out = (C_avg_N - B) * K, В (замораживается при AZ/REF) */
     double b;                 /* базовая линия B, коды */
-    double k;                 /* масштаб K, В/код */
+    double k;                 /* масштаб K, В/код; знак может быть отрицательным */
     double sigma_z;           /* СКО Auto-Zero, коды */
     double z_last;            /* z_k последнего завершённого Auto-Zero, коды */
     double v_cal;             /* V_cal_eff запущенного/завершённого REF-CHECK, В */
     uint32_t v_cal_uv;        /* образцовое напряжение (U_ион до делителя), мкВ */
-    double k_meas;            /* K, измеренный последним REF-CHECK, В/код */
+    double k_meas;            /* K последнего REF-CHECK, В/код (со знаком измерения) */
     uint8_t cal_valid;        /* 1 = B задана первым Auto-Zero */
-    uint8_t ref_ok;           /* 1 = k_meas в допуске DECIMATION_REF_TOLERANCE */
+    uint8_t ref_ok;           /* 1 = |k_meas| в допуске DECIMATION_REF_TOLERANCE */
     uint8_t az_active;        /* 1 = Auto-Zero выполняется */
     uint8_t ref_active;       /* 1 = REF-CHECK выполняется */
     uint8_t ref_quick;        /* род REF-CHECK: 1 = фоновый (N = 80, без Flash), 0 = ручной;
@@ -122,7 +124,8 @@ uint32_t decimation_window_ms(void);        /* W = N * 1000 / DECIMATION_FORS_RA
 void decimation_reset_window(void);
 
 /* Применение восстановленной из cal_store калибровки. Накопление окна
-   сбрасывается; k <= 0 отбрасывается (остаётся DECIMATION_K_NOM) и учитывается в errors.
+   сбрасывается; k = 0 и нечисловые k отбрасываются (остаётся DECIMATION_K_NOM)
+   и учитываются в errors; ненулевой k принимается любым по знаку.
    Образцовое напряжение (v_cal_uv) восстанавливает сам cal_store. */
 void decimation_apply_calibration(double b, double k, double sigma_z,
                                   uint8_t cal_valid, uint8_t ref_ok);
