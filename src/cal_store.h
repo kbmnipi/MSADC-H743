@@ -12,9 +12,22 @@
  *   FLASH_NB_32BITWORD_IN_FLASHWORD = 8 -> flash-слово 32 байта;
  *   HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, FlashAddress, DataAddress),
  *     FlashAddress выровнен по 32 байта, DataAddress — 32-битный указатель на буфер;
- *   HAL_FLASHEx_Erase: FLASH_EraseInitTypeDef{TypeErase, Banks, Sector, NbSectors,
- *     VoltageRange} и Banks применяется и при FLASH_TYPEERASE_SECTORS
- *     (stm32h7xx_hal_flash_ex.c:263-284) -> FLASH_BANK_2 + FLASH_SECTOR_7;
+ *   HAL_FLASH_Unlock()/HAL_FLASH_Lock() работают сразу с обоими банками (KEYR2 и
+ *     CR2.LOCK — stm32h7xx_hal_flash.c:867-935), т.е. доступ к CR2/SR2/CCR2 только
+ *     между ними;
+ *   раскладка CR2/SR2 совпадает с CR1/SR1, макросы имени банка не несут:
+ *     FLASH_CR_SER (bit2), FLASH_CR_PSIZE_Pos = 4, FLASH_CR_START (bit7),
+ *     FLASH_CR_SNB_Pos = 8 (stm32h743xx.h:10709-10728); HAL применяет те же макросы
+ *     к FLASH->CR2 (stm32h7xx_hal_flash_ex.c:1218-1231), FLASH_VOLTAGE_RANGE_3 =
+ *     FLASH_CR_PSIZE_1 = x32 (stm32h7xx_hal_flash_ex.h:217), FLASH_SECTOR_7 = 7U
+ *     (stm32h7xx_hal_flash.h:355);
+ *   флаги банка 2 = FLASH_SR_x | 0x80000000 (stm32h7xx_hal_flash.h:210-236),
+ *     читаются из FLASH->SR2 и снимаются записью в FLASH->CCR2
+ *     (__HAL_FLASH_GET_FLAG_BANK2 — там же:644, __HAL_FLASH_CLEAR_FLAG_BANK2 — :693);
+ *   HAL ждёт окончания операции по QW и сидит в цикле до FLASH_TIMEOUT_VALUE =
+ *     50000 мс (stm32h7xx_hal_flash.c:105, 1076-1102) — больше таймаута IWDG
+ *     (1.09..3.01 с), поэтому стирание сектора в модуле ведёт собственный цикл
+ *     с iwdg_refresh() внутри ожидания (BUG-1 Шага 2.5c);
  *   __HAL_RCC_BKPRAM_CLK_ENABLE() — бит RCC_AHB4ENR_BKPRAMEN (stm32h7xx_hal_rcc.h:1573).
  *
  * Все вызовы — только из главного цикла: стирание и программирование Flash блокирующие.
@@ -80,6 +93,11 @@ typedef struct {
     uint32_t flash_errors;  /* ошибки unlock/erase/program/readback */
     uint32_t bad_records;   /* повреждённые или чужие записи в журнале */
     uint32_t erase_pending; /* 1 = сектор требует стирания перед следующей записью */
+    uint32_t last_wait_ms;  /* ожидание свободы Bank2 в cal_store_init(), мс */
+    uint32_t last_erase_ms; /* длительность последнего стирания Sector7, мс */
+    uint32_t last_clear_ms; /* длительность последнего cal_store_clear(), мс */
+    uint32_t erase_timeouts;    /* ожидание Bank2 вышло за CAL_FLASH_TIMEOUT_MS */
+    uint32_t erase_error_flags; /* значение SR2 при ошибке стирания (для отладки) */
 } cal_store_stats_t;
 
 /* CRC-32 IEEE 802.3: отражённый, инициализация 0xFFFFFFFF, финальное инвертирование */
@@ -110,10 +128,13 @@ uint8_t cal_store_set_v_cal_uv(uint32_t v_cal_uv);
 uint8_t cal_store_save_bkpram(double b, double k, double sigma_z, uint32_t flags);
 
 /* Append новой записи в журнал Flash + зеркало Backup SRAM (после REF-CHECK).
-   Сектор стирается только если он полон или следующий слот повреждён. */
+   Сектор стирается только если он полон или следующий слот повреждён; стирание
+   Sector7 — собственным циклом ожидания SR2 с iwdg_refresh() внутри, длительность
+   попадает в stats.last_erase_ms. */
 uint8_t cal_store_save_flash(double b, double k, double sigma_z, uint32_t flags);
 
-/* Новая запись с CAL_FLAG_CLEARED в Backup SRAM и в журнале Flash */
+/* Новая запись с CAL_FLAG_CLEARED в Backup SRAM и в журнале Flash.
+   Полная длительность — в stats.last_clear_ms (печатается в строке "CAL cleared t=.."). */
 uint8_t cal_store_clear(void);
 
 void cal_store_get_stats(cal_store_stats_t *out);

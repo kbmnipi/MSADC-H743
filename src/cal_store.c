@@ -15,20 +15,52 @@
  * питания в любой момент, кроме самого момента стирания сектора.
  *
  * ПОЧЕМУ СТИРАНИЕ ТОЛЬКО ПРИ ПОЛНОМ ИЛИ ПОВРЕЖДЁННОМ СЕКТОРЕ. Стирание — единственная
- * операция, уничтожающая историю калибровок, и оно блокирующее: по RM0433 стирание
- * сектора 128K занимает единицы секунд, и на время стирания доступ к банку
- * задерживается. С Шага 2.5a работает аппаратный IWDG (nominal ~1.6 с, наихудший
- * случай на fastest LSI 47 кГц — 1.09 с), поэтому вокруг HAL_FLASHEx_Erase стоят
- * iwdg_refresh(): до операции счётчик перезагружается полностью, а подкормка во
- * время polling-цикла HAL невозможна (главный цикл заблокирован внутри вызова);
- * стирание Bank2 Sector7 при исполнении из Bank1 по времени заведомо короче
- * таймаута (RM0433: units of seconds worst case, типично десятки мс) и не должно
- * вызвать сброс. Дополнительного механизма здесь нет сознательно: при зависании
- * стирания (аномалия питания) сброс IWDG — штатный исход.
- * До появления IWDG стирание выполнялось как можно реже: только когда слоты
- * кончились (next_slot == CAL_FLASH_MAX_RECORDS или выставлен erase_pending)
- * либо когда в журнале найдена не пустая и не валидная запись (bad_records).
- * До тех пор журнал только растёт.
+ * операция, уничтожающая историю калибровок: оно выполняется только когда слоты
+ * кончились (next_slot == CAL_FLASH_MAX_RECORDS или выставлен erase_pending) либо
+ * когда в журнале найдена не пустая и не валидная запись (bad_records). До тех пор
+ * журнал только растёт.
+ *
+ * ПОЧЕМУ СТИРАНИЕ ВЕДЁТСЯ СВОИМ ЦИКЛОМ, А НЕ HAL_FLASHEx_Erase (BUG-1 Шага 2.5c).
+ * В живом логе (запись 13:31..13:44 по местному времени стенда, msadc_k2.log) два
+ * сброса IWDG (RST=IWDG) стоят ровно в конце пути CAL_CLEAR: последний нормальный
+ * отчёт 16:35:42.851 -> баннер 16:35:44.742 (разрыв 1.89 с) и UI key='7' cmd=6
+ * 16:36:08.670 -> баннер 16:36:10.295 (разрыв 1.62 с); строка "CAL cleared" ни в
+ * одном случае не напечатана, но зеркало Backup SRAM уже создано (после ребута
+ * CAL src=BKPRAM seq=45 и seq=47). Причина: HAL_FLASHEx_Erase ждёт окончания через
+ * FLASH_WaitForLastOperation(FLASH_TIMEOUT_VALUE) с FLASH_TIMEOUT_VALUE = 50000 мс
+ * (stm32h7xx_hal_flash_ex.c:103, stm32h7xx_hal_flash.c:105), то есть главный цикл
+ * может висеть внутри HAL до 50 с, а IWDG (LSI/64, reload 800) срабатывает через
+ * 1.09..3.01 с. Подкормка iwdg_refresh() ДО и ПОСЛЕ вызова HAL этого не покрывает:
+ * внутри polling-цикла HAL кормить сторож нечем. Здесь — собственный цикл: ожидание
+ * свободы Bank2 по SR2 (BSY/QW) с iwdg_refresh() каждые CAL_IWDG_REFRESH_MS и
+ * собственным пределом CAL_FLASH_TIMEOUT_MS; длительность стирания замеряется через
+ * HAL_GetTick() и печатается ("CAL cleared t=... er=...").
+ *
+ * ВОССТАНОВЛЕНИЕ ПОСЛЕ ОБРЫВА СТИРАНИЯ. Сброс посреди стирания оставляет во Flash-
+ * контроллере незавершённую операцию и установленные биты CR2 (SER/SNB/START) и
+ * флаги SR2; первое же обращение к журналу (чтение Bank2 при занятом банке или
+ * HAL_FLASH_Program с SER=1) ушло бы в то же самое 50-секундное ожидание. Поэтому
+ * cal_store_init() перед сканированием журнала разблокирует CR, ждёт свободу Bank2
+ * с подкормкой IWDG и снимает остатки (CR2 -> 0 в части PG/SER/BER/SNB/PSIZE/START,
+ * флаги SR2 — записью в CCR2), как это делает HAL после своей операции.
+ *
+ * ФАКТЫ ПО РЕГИСТРАМ (проверено по установленному framework-stm32cubeh7):
+ *   CR1 и CR2 имеют одинаковую раскладку, CMSIS-имена без суффикса банка:
+ *     FLASH_CR_SER (bit2), FLASH_CR_PSIZE_Pos=4 (FLASH_VOLTAGE_RANGE_3 =
+ *     FLASH_CR_PSIZE_1, x32 — stm32h7xx_hal_flash_ex.h:217), FLASH_CR_START (bit7),
+ *     FLASH_CR_SNB_Pos=8/Msk 0x7 (stm32h743xx.h:10709-10728); HAL сам применяет эти
+ *     макросы к FLASH->CR2 (stm32h7xx_hal_flash_ex.c:1218-1231);
+ *   флаги банка 2 несут маркер банка в bit31 и маскируются при доступе:
+ *     FLASH_FLAG_BSY_BANK2/QW_BANK2/EOP_BANK2/ALL_ERRORS_BANK2 = FLASH_SR_x | 0x80000000
+ *     (stm32h7xx_hal_flash.h:210-236); __HAL_FLASH_GET_FLAG_BANK2 читает FLASH->SR2
+ *     со снятием mask 0x7FFFFFFF (там же:644), __HAL_FLASH_CLEAR_FLAG_BANK2 пишет
+ *     FLASH->CCR2 (там же:693);
+ *   HAL ждёт окончания по флагу QW, а не BSY (stm32h7xx_hal_flash.c:1076-1102),
+ *     после чего снимает EOP/ошибки через CCR2 и гасит SER|SNB в CR2
+ *     (stm32h7xx_hal_flash_ex.c:272-283);
+ *   HAL_FLASH_Unlock()/HAL_FLASH_Lock() открывают и закрывают ОБА банка
+ *     (KEYR2/CR2.LOCK — stm32h7xx_hal_flash.c:867-935), поэтому запись в CR2/SR2
+ *     возможна только между ними.
  *
  * ПРОГРАММИРОВАНИЕ БАНКА 2 ПРИ ИСПОЛНЕНИИ КОДА ИЗ БАНКА 1. Код и .isr_vector лежат в
  * Bank1 (исполняемая область FLASH = 1920K = Bank1 Sector0..7 + Bank2 Sector0..6,
@@ -239,6 +271,169 @@ static uint32_t bkp_mirror_addr(void)
     return addr;
 }
 
+/* Предел ожидания свободы Bank2 (стирание/программирование) и шаг подкормки IWDG.
+   CAL_FLASH_TIMEOUT_MS заведомо больше типичного стирания сектора 128K (единицы
+   секунд) и в 4 раза меньше HAL-ного FLASH_TIMEOUT_VALUE = 50000 мс; главное — что
+   IWDG кормится внутри цикла, поэтому сторож не успевает сработать (1.09..3.01 с). */
+#define CAL_FLASH_TIMEOUT_MS  12000U
+#define CAL_IWDG_REFRESH_MS   100U
+
+/* Ошибки в SR2 (раскладка SR1/SR2 одинакова, имена без суффикса банка). */
+#define CAL_SR_ERRORS (FLASH_SR_WRPERR | FLASH_SR_PGSERR | FLASH_SR_STRBERR | \
+                       FLASH_SR_INCERR | FLASH_SR_OPERR  | FLASH_SR_RDPERR  | \
+                       FLASH_SR_RDSERR | FLASH_SR_SNECCERR | FLASH_SR_DBECCERR)
+#define CAL_SR_BUSY   (FLASH_SR_BSY | FLASH_SR_QW)
+
+/*
+ * Ожидание свободы банка 2 (BSY2 = 0 и QW2 = 0) с подкормкой IWDG.
+ * Bank1 в проекте не программируется и не стирается (код в Bank1, журнал в Bank2
+ * Sector7), операции над банками по RM0433 независимы, поэтому ждём только Bank2.
+ * 0 = банк свободен, 1 = превышен CAL_FLASH_TIMEOUT_MS. waited_ms (если не NULL)
+ * получает длительность ожидания в мс.
+ */
+static uint8_t cal_bank2_wait_free(uint32_t *waited_ms)
+{
+    uint32_t t0 = HAL_GetTick();
+    uint32_t last = t0;
+
+    while ((FLASH->SR2 & CAL_SR_BUSY) != 0U) {
+        uint32_t now = HAL_GetTick();
+
+        if ((now - t0) > CAL_FLASH_TIMEOUT_MS) {
+            if (waited_ms != NULL) {
+                *waited_ms = now - t0;
+            }
+            return 1U;
+        }
+        if ((now - last) >= CAL_IWDG_REFRESH_MS) {
+            last = now;
+            iwdg_refresh();
+        }
+    }
+
+    if (waited_ms != NULL) {
+        *waited_ms = HAL_GetTick() - t0;
+    }
+    return 0U;
+}
+
+/*
+ * Снятие остатков операции в Bank2: биты CR2 (PG/SER/BER/SNB/PSIZE/START) и флаги
+ * SR2 записью в CCR2 — ровно то, что делает HAL после своей операции
+ * (stm32h7xx_hal_flash_ex.c:272-283, stm32h7xx_hal_flash.c:1104-1152). Нужен
+ * разблокированный CR2 (вызывать между HAL_FLASH_Unlock/HAL_FLASH_Lock).
+ */
+static void cal_bank2_clear_residual(void)
+{
+    CLEAR_BIT(FLASH->CR2, FLASH_CR_PG | FLASH_CR_SER | FLASH_CR_BER |
+                          FLASH_CR_SNB | FLASH_CR_PSIZE | FLASH_CR_START);
+    __HAL_FLASH_CLEAR_FLAG_BANK2(FLASH_FLAG_EOP_BANK2 | FLASH_FLAG_ALL_ERRORS_BANK2);
+}
+
+/*
+ * Приведение Bank2 в исходное состояние перед первым чтением журнала: ожидание
+ * свободы (с подкормкой IWDG) и снятие остатков после сброса посреди стирания.
+ * 0 = банк свободен и очищен, 1 = unlock не прошёл или ожидание вышло за предел.
+ */
+static uint8_t cal_bank2_prepare(uint32_t *waited_ms)
+{
+    uint8_t err;
+
+    if (waited_ms != NULL) {
+        *waited_ms = 0U;
+    }
+
+    if (HAL_FLASH_Unlock() != HAL_OK) {
+        return 1U;
+    }
+
+    err = cal_bank2_wait_free(waited_ms);
+    cal_bank2_clear_residual();
+    (void)HAL_FLASH_Lock();
+
+    return err;
+}
+
+/*
+ * Стирание Sector7 банка 2 (0x081E0000..0x081FFFFF) без HAL_FLASHEx_Erase.
+ * Последовательность по RM0433 3.3.4 (Sector erase): убедиться, что банк свободен;
+ * погасить остатки; выставить SER + PSIZE + SNB; затем отдельной записью START;
+ * ждать снятия BSY/QW с подкормкой IWDG; проверить флаги ошибок SR2; снять EOP и
+ * SER|SNB. erase_ms получает длительность от START до освобождения банка.
+ * 0 = сектор стёрт, 1 = ошибка (учтена в s_stats).
+ */
+static uint8_t cal_erase_sector7(uint32_t *erase_ms)
+{
+    uint32_t waited;
+    uint32_t t0;
+    uint32_t last;
+    uint32_t sr;
+
+    if (erase_ms != NULL) {
+        *erase_ms = 0U;
+    }
+
+    if (HAL_FLASH_Unlock() != HAL_OK) {
+        s_stats.flash_errors++;
+        return 1U;
+    }
+
+    if (cal_bank2_wait_free(&waited) != 0U) {
+        s_stats.flash_errors++;
+        s_stats.erase_timeouts++;
+        (void)HAL_FLASH_Lock();
+        return 1U;
+    }
+    cal_bank2_clear_residual();
+
+    SET_BIT(FLASH->CR2, FLASH_CR_SER | FLASH_VOLTAGE_RANGE_3 |
+                        (FLASH_SECTOR_7 << FLASH_CR_SNB_Pos));
+    __DSB(); /* START — отдельной записью после SER/PSIZE/SNB */
+    SET_BIT(FLASH->CR2, FLASH_CR_START);
+
+    t0 = HAL_GetTick();
+    last = t0;
+    while ((FLASH->SR2 & CAL_SR_BUSY) != 0U) {
+        uint32_t now = HAL_GetTick();
+
+        if ((now - t0) > CAL_FLASH_TIMEOUT_MS) {
+            if (erase_ms != NULL) {
+                *erase_ms = now - t0;
+            }
+            s_stats.flash_errors++;
+            s_stats.erase_timeouts++;
+            s_stats.erase_pending = 1U; /* следующая запись — после повторной подготовки */
+            (void)HAL_FLASH_Lock();
+            return 1U;
+        }
+        if ((now - last) >= CAL_IWDG_REFRESH_MS) {
+            last = now;
+            iwdg_refresh();
+        }
+    }
+    if (erase_ms != NULL) {
+        *erase_ms = HAL_GetTick() - t0;
+    }
+
+    sr = FLASH->SR2;
+    if ((sr & CAL_SR_ERRORS) != 0U) {
+        s_stats.erase_error_flags = sr;
+        s_stats.flash_errors++;
+        cal_bank2_clear_residual();
+        (void)HAL_FLASH_Lock();
+        return 1U;
+    }
+    if ((sr & FLASH_SR_EOP) != 0U) {
+        __HAL_FLASH_CLEAR_FLAG_BANK2(FLASH_FLAG_EOP_BANK2);
+    }
+
+    CLEAR_BIT(FLASH->CR2, FLASH_CR_SER | FLASH_CR_SNB);
+    (void)HAL_FLASH_Lock();
+    iwdg_refresh(); /* стирание закончено: полный остаток таймаута на следующие шаги */
+
+    return 0U;
+}
+
 /*
  * Включение Backup SRAM и зеркала регулятора, чтение зеркала, затем сканирование
  * журнала Flash. Возвращает cal_source_t.
@@ -252,6 +447,7 @@ uint32_t cal_store_init(void)
     uint8_t mirror_ok = 0U;
     uint8_t link_ok;
     uint32_t best_seq = 0U;
+    uint32_t waited = 0U;
     uint32_t slot;
 
     HAL_PWR_EnableBkUpAccess();
@@ -280,6 +476,18 @@ uint32_t cal_store_init(void)
         s_have_record = 0U;
         return (uint32_t)CAL_SRC_NONE; /* ничего не читаем и не пишем */
     }
+
+    /* Подготовка Bank2 до первого чтения журнала (BUG-1 Шага 2.5c): после сброса
+       IWDG посреди стирания контроллер может остаться занятым, а CR2 — в режиме
+       стирания; чтение занятого банка и HAL_FLASH_Program с SER=1 ушли бы в
+       50-секундное ожидание HAL. В main.c cal_store_init() идёт ДО iwdg_init(),
+       поэтому подкормка внутри ожидания здесь — no-op (s_started = 0) и работает
+       только как страховка при перестановке порядка инициализаций. */
+    if (cal_bank2_prepare(&waited) != 0U) {
+        s_stats.flash_errors++;
+        s_stats.erase_timeouts++;
+    }
+    s_stats.last_wait_ms = waited;
 
     /* d) зеркало Backup SRAM — приоритетный источник значения, но журнал Flash
        сканируется ВСЕГДА: next_slot и erase_pending нужны для следующей записи,
@@ -394,29 +602,16 @@ uint8_t cal_store_save_flash(double b, double k, double sigma_z, uint32_t flags)
 
     build_record(&rec, seq, b, k, sigma_z, flags);
 
-    /* Стирание — только при полном или повреждённом секторе (см. шапку файла). */
+    /* Стирание — только при полном или повреждённом секторе (см. шапку файла),
+       своим циклом с подкормкой IWDG внутри ожидания (cal_erase_sector7). */
     if ((s_stats.erase_pending != 0U) || (s_stats.next_slot >= CAL_FLASH_MAX_RECORDS)) {
-        FLASH_EraseInitTypeDef e;
-        uint32_t serr = 0xFFFFFFFFU;
+        uint32_t erase_ms = 0U;
 
-        memset(&e, 0, sizeof(e));
-        if (HAL_FLASH_Unlock() != HAL_OK) {
-            s_stats.flash_errors++;
+        if (cal_erase_sector7(&erase_ms) != 0U) {
+            s_stats.last_erase_ms = erase_ms;
             return 1U;
         }
-        e.TypeErase = FLASH_TYPEERASE_SECTORS;
-        e.Banks = FLASH_BANK_2;      /* применяется и при FLASH_TYPEERASE_SECTORS */
-        e.Sector = FLASH_SECTOR_7;   /* 0x081E0000..0x081FFFFF */
-        e.NbSectors = 1U;
-        e.VoltageRange = FLASH_VOLTAGE_RANGE_3;
-        iwdg_refresh(); /* полный остаток таймаута (>=1.09 с) на время polling-цикла */
-        if (HAL_FLASHEx_Erase(&e, &serr) != HAL_OK) {
-            HAL_FLASH_Lock();
-            s_stats.flash_errors++;
-            return 1U;
-        }
-        iwdg_refresh(); /* после стирания — счётчик перезагружен до следующих шагов */
-        HAL_FLASH_Lock();
+        s_stats.last_erase_ms = erase_ms;
         s_stats.flash_erases++;
         s_stats.next_slot = 0U;
         s_stats.erase_pending = 0U;
@@ -474,6 +669,7 @@ uint8_t cal_store_clear(void)
     cal_record_t rec __attribute__((aligned(64)));
     uint8_t r_bkp;
     uint8_t r_flash;
+    uint32_t t0 = HAL_GetTick();
 
     build_record(&rec, s_stats.last_seq + 1U, 0.0, 0.0, 0.0, CAL_FLAG_CLEARED);
     r_bkp = write_bkpram(&rec);
@@ -483,6 +679,7 @@ uint8_t cal_store_clear(void)
         s_valid = flags_apply(rec.flags); /* CLEARED -> 0: калибровка не применяется */
     }
     r_flash = cal_store_save_flash(0.0, 0.0, 0.0, CAL_FLAG_CLEARED);
+    s_stats.last_clear_ms = HAL_GetTick() - t0;
 
     return (uint8_t)((r_bkp == 0U) && (r_flash == 0U) ? 0U : 1U);
 }

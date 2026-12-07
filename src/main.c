@@ -443,12 +443,15 @@ static void msadc_print_calstore(void)
 
     cal_store_get_stats(&cs);
     len = snprintf(line, sizeof(line),
-                   "CAL seq=%lu nxt=%lu src=%s bkp=%lu fer=%lu fwr=%lu ferr=%lu ber=%lu bad=%lu\r\n",
+                   "CAL seq=%lu nxt=%lu src=%s bkp=%lu fer=%lu fwr=%lu ferr=%lu ber=%lu bad=%lu"
+                   " ep=%lu eto=%lu er=%lum lw=%lum\r\n",
                    (unsigned long)cs.last_seq, (unsigned long)cs.next_slot,
                    msadc_cal_source_name(cs.source), (unsigned long)cs.bkp_writes,
                    (unsigned long)cs.flash_erases, (unsigned long)cs.flash_writes,
                    (unsigned long)cs.flash_errors, (unsigned long)cs.bkp_errors,
-                   (unsigned long)cs.bad_records);
+                   (unsigned long)cs.bad_records, (unsigned long)cs.erase_pending,
+                   (unsigned long)cs.erase_timeouts, (unsigned long)cs.last_erase_ms,
+                   (unsigned long)cs.last_wait_ms);
     if (len < 0) {
         Error_Handler();
         return;
@@ -527,10 +530,26 @@ static void msadc_start_auto_zero(void)
 
 static void msadc_clear_calibration(void)
 {
+    cal_store_stats_t cs;
+    uint8_t ok;
+
     /* калибровка в номинал + CAL_FLAG_CLEARED в зеркало и журнал, затем Auto-Zero
-       (docs/04 5: сброс калибровки требует немедленного замера нуля) */
+       (docs/04 5: сброс калибровки требует немедленного замера нуля).
+       t — полная длительность cal_store_clear(), er — стирания Sector7 (0, если
+       стирания не было): по ним видно, не ушёл ли главный цикл в длинную операцию */
     decimation_reset_calibration();
-    msadc_uart_write(cal_store_clear() == 0U ? "CAL cleared\r\n" : "CAL clear ERR\r\n");
+    ok = cal_store_clear();
+    cal_store_get_stats(&cs);
+
+    if (snprintf(msadc_line, sizeof(msadc_line),
+                 "CAL %s t=%lums er=%lums ep=%lu eto=%lu\r\n",
+                 (ok == 0U) ? "cleared" : "clear ERR",
+                 (unsigned long)cs.last_clear_ms, (unsigned long)cs.last_erase_ms,
+                 (unsigned long)cs.erase_pending, (unsigned long)cs.erase_timeouts) < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(msadc_line);
     msadc_start_auto_zero();
 }
 
