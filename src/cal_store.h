@@ -26,8 +26,15 @@
  *     (__HAL_FLASH_GET_FLAG_BANK2 — там же:644, __HAL_FLASH_CLEAR_FLAG_BANK2 — :693);
  *   HAL ждёт окончания операции по QW и сидит в цикле до FLASH_TIMEOUT_VALUE =
  *     50000 мс (stm32h7xx_hal_flash.c:105, 1076-1102) — больше таймаута IWDG
- *     (1.09..3.01 с), поэтому стирание сектора в модуле ведёт собственный цикл
- *     с iwdg_refresh() внутри ожидания (BUG-1 Шага 2.5c);
+ *     (1.09..3.01 с), поэтому и стирание сектора, и программирование flash-слова
+ *     (BUG-1 и BUG-3 Шага 2.5e) ведут собственный цикл ожидания SR2 с
+ *     iwdg_refresh() внутри; HAL_FLASH_Program() не применяется: тот же
+ *     FLASH_WaitForLastOperation() стоит и в нём (stm32h7xx_hal_flash.c:185-300);
+ *   PSIZE для программирования HAL не выставляет (в stm32h7xx_hal_flash.c макроса
+ *     FLASH_CR_PSIZE нет вовсе; PSIZE ставит только путь стирания в
+ *     stm32h7xx_hal_flash_ex.c:1118-1232), поэтому собственный программатор сам
+ *     выставляет FLASH_VOLTAGE_RANGE_3 = x32 перед записью 8 слов и снимает PSIZE
+ *     после операции;
  *   __HAL_RCC_BKPRAM_CLK_ENABLE() — бит RCC_AHB4ENR_BKPRAMEN (stm32h7xx_hal_rcc.h:1573).
  *
  * Все вызовы — только из главного цикла: стирание и программирование Flash блокирующие.
@@ -98,6 +105,9 @@ typedef struct {
     uint32_t last_clear_ms; /* длительность последнего cal_store_clear(), мс */
     uint32_t erase_timeouts;    /* ожидание Bank2 вышло за CAL_FLASH_TIMEOUT_MS */
     uint32_t erase_error_flags; /* значение SR2 при ошибке стирания (для отладки) */
+    uint32_t last_prog_ms;      /* длительность программирования 2 flash-слов последней записи, мс */
+    uint32_t program_timeouts;  /* ожидание Bank2 вышло за CAL_FLASH_TIMEOUT_MS при записи */
+    uint32_t program_error_flags; /* значение SR2 при ошибке программирования */
 } cal_store_stats_t;
 
 /* CRC-32 IEEE 802.3: отражённый, инициализация 0xFFFFFFFF, финальное инвертирование */
@@ -136,6 +146,27 @@ uint8_t cal_store_save_flash(double b, double k, double sigma_z, uint32_t flags)
 /* Новая запись с CAL_FLAG_CLEARED в Backup SRAM и в журнале Flash.
    Полная длительность — в stats.last_clear_ms (печатается в строке "CAL cleared t=.."). */
 uint8_t cal_store_clear(void);
+
+/* Диагностика BUG-3 (Шаг 2.5e): поэтапный трекер записи журнала. Колбэк назначает
+   главный цикл; вызовы трека — только из главного цикла (не из ISR). По ним видно,
+   на каком этапе главный цикл не вернулся (в живом логе сброс IWDG случается ровно
+   здесь). stage — CAL_STG_*, sr2 — снимок FLASH->SR2 в момент этапа, ms — HAL_GetTick(). */
+#define CAL_STG_SAVE_START   1U  /* cal_store_save_flash() начата */
+#define CAL_STG_ERASE_DONE   2U  /* стирание Sector7 завершено (если требовалось) */
+#define CAL_STG_WORD1_DONE   3U  /* первое flash-слово записано и банк свободен */
+#define CAL_STG_WORD2_DONE   4U  /* второе flash-слово записано и банк свободен */
+#define CAL_STG_READBACK_OK  5U  /* контрольное чтение журнала совпало */
+#define CAL_STG_MIRROR_DONE  6U  /* зеркало Backup SRAM обновлено */
+#define CAL_STG_SAVE_DONE    7U  /* сохранение завершено успешно */
+#define CAL_STG_READBACK_BAD 8U  /* контрольное чтение журнала НЕ совпало */
+#define CAL_STG_WORD1_FAIL   9U  /* ошибка/таймаут первого flash-слова */
+#define CAL_STG_WORD2_FAIL  10U  /* ошибка/таймаут второго flash-слова */
+#define CAL_STG_ERASE_FAIL  11U  /* ошибка/таймаут стирания Sector7 */
+#define CAL_STG_READ_BEGIN  12U  /* началось снятие строк DCache перед контрольным чтением */
+#define CAL_STG_READ_GO     13U  /* DCache снят, начинается чтение журнала из Flash */
+#define CAL_STG_READ_BACK   14U  /* чтение журнала вернулось, начинается сравнение */
+
+void cal_store_set_trace(void (*fn)(uint32_t stage, uint32_t sr2, uint32_t ms));
 
 void cal_store_get_stats(cal_store_stats_t *out);
 

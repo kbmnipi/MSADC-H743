@@ -36,6 +36,18 @@
  * собственным пределом CAL_FLASH_TIMEOUT_MS; длительность стирания замеряется через
  * HAL_GetTick() и печатается ("CAL cleared t=... er=...").
  *
+ * ПОЧЕМУ ПРОГРАММИРОВАНИЕ ВЕДЁТСЯ СВОИМ ЦИКЛОМ, А НЕ HAL_FLASH_Program (BUG-3 Шага
+ * 2.5e). Тот же 50-секундный polling стоит в HAL_FLASH_Program() дважды: перед
+ * выставлением PG и после записи 8 слов (stm32h7xx_hal_flash.c:185-300), и ждёт он
+ * снятия FLASH_FLAG_QW_BANK2 (stm32h7xx_hal_flash.c:1076-1102). В живом логе
+ * msadc_live3.log ручной REF-CHECK (клавиша '4') завис ровно там: последний отчёт
+ * 11:57:48.637 -> баннер 11:57:50.498 RST=IWDG (разрыв 1.861 с), "REF q=0 ..." не
+ * напечатана, при этом запись seq=71 в журнале целая (после ребута CAL seq=71
+ * nxt=11, bad=0, ep=0) — программирование дошло до конца, а главный цикл не вернулся
+ * из ожидания. Дополнительно: PSIZE для программирования HAL не выставляет вовсе
+ * (в stm32h7xx_hal_flash.c макроса FLASH_CR_PSIZE нет; PSIZE ставит только путь
+ * стирания), а для 256-битного flash-слова при VDD 3.3 В он обязан быть x32.
+ *
  * ВОССТАНОВЛЕНИЕ ПОСЛЕ ОБРЫВА СТИРАНИЯ. Сброс посреди стирания оставляет во Flash-
  * контроллере незавершённую операцию и установленные биты CR2 (SER/SNB/START) и
  * флаги SR2; первое же обращение к журналу (чтение Bank2 при занятом банке или
@@ -73,8 +85,9 @@
  * ЗАЧЕМ SCB_InvalidateDCache_by_Addr ПЕРЕД КОНТРОЛЬНЫМ ЧТЕНИЕМ. Cortex-M7 имеет
  * DCache (write-back, write-allocate): если строка уже была в кэше, контрольное
  * чтение вернуло бы устаревшие данные, а не то, что реально записано во Flash.
- * В текущей сборке system_stm32h7xx.c кэши не включает, поэтому вызов — страховка
- * на случай их включения (SCB_EnableDCache) вместе с MPU на Шаге 2.5.
+ * В текущей сборке system_stm32h7xx.c кэши не включает, поэтому обращение к DCISW
+ * делается только при реально включённом DCache (проверка SCB->CCR DC) и служит
+ * страховкой на случай включения SCB_EnableDCache вместе с MPU на Шаге 2.5.
  */
 #include "cal_store.h"
 
@@ -105,6 +118,7 @@ extern uint32_t __cal_flash_end[];
 
 #define CAL_RECORD_WORDS (CAL_RECORD_SIZE / 4U) /* 16 слов на запись */
 #define CAL_FLASHWORD_BYTES (FLASH_NB_32BITWORD_IN_FLASHWORD * 4U) /* 32 */
+#define CAL_FLASHWORD_WORDS FLASH_NB_32BITWORD_IN_FLASHWORD /* 8 слов по 32 бита */
 
 /* Зеркало калибровки. Секция .backup_sram (NOLOAD): startup и приложение её не
    обнуляют, содержимое переживает сброс и питание от VBAT. Обращение к нему —
@@ -120,6 +134,22 @@ static uint8_t s_have_record __attribute__((section(".dtcm_bss")));
 static uint8_t s_valid __attribute__((section(".dtcm_bss")));
 /* Действующее образцовое напряжение (мкВ), которым штампуется каждая новая запись. */
 static uint32_t s_v_cal_uv __attribute__((section(".dtcm_bss")));
+
+/* Колбэк поэтапной диагностики (BUG-3) — назначается главным циклом, вызывается только
+   из главного цикла. NULL = трек выключен (например, до cal_store_set_trace()). */
+static void (*s_trace)(uint32_t stage, uint32_t sr2, uint32_t ms) __attribute__((section(".dtcm_bss")));
+
+void cal_store_set_trace(void (*fn)(uint32_t stage, uint32_t sr2, uint32_t ms))
+{
+    s_trace = fn;
+}
+
+static void cal_trace(uint32_t stage)
+{
+    if (s_trace != NULL) {
+        s_trace(stage, FLASH->SR2, HAL_GetTick());
+    }
+}
 
 /*
  * CRC-32 IEEE 802.3: отражённый, полином 0xEDB88320, init 0xFFFFFFFF,
@@ -278,6 +308,18 @@ static uint32_t bkp_mirror_addr(void)
 #define CAL_FLASH_TIMEOUT_MS  12000U
 #define CAL_IWDG_REFRESH_MS   100U
 
+/* Выдержка перед контрольным чтением Bank2 после программирования (BUG-3 Шага 2.5e).
+   В живых логах зависание трижды случилось ровно на первом обращении к банку после
+   записи (msadc_live3.log: 11:57:48.637 -> 11:57:50.498 RST=IWDG; msadc_live4.log:
+   12:13:16.813 -> 12:13:18.849 и 12:22:00.504 stg=4 -> 12:22:02.137), при том что
+   SR2 уже был 0 (BSY2/QW2/WBNE2 сняты) и оба flash-слова в журнале оказались целыми.
+   В msadc_live5.log (12:27:19) между окончанием записи слова (stg=4) и чтением (stg=13)
+   появилось ~5 мс другой работы (печать этапов) — и весь путь stg=1..7 + "REF q=0
+   N=320 ... ok=1" прошёл без сброса.    Вывод: внутреннее программирование страницы (ECC и высоковольтная часть)
+   продолжается после снятия BSY/QW, и читать тот же банк нужно не сразу.
+   Выдержка вынесена в явный цикл с подкормкой IWDG. */
+#define CAL_READ_SETTLE_MS 10U
+
 /* Ошибки в SR2 (раскладка SR1/SR2 одинакова, имена без суффикса банка). */
 #define CAL_SR_ERRORS (FLASH_SR_WRPERR | FLASH_SR_PGSERR | FLASH_SR_STRBERR | \
                        FLASH_SR_INCERR | FLASH_SR_OPERR  | FLASH_SR_RDPERR  | \
@@ -432,6 +474,123 @@ static uint8_t cal_erase_sector7(uint32_t *erase_ms)
     iwdg_refresh(); /* стирание закончено: полный остаток таймаута на следующие шаги */
 
     return 0U;
+}
+
+/*
+ * Программирование одного flash-слова банка 2 (32 байта = 8 слов по 32 бита) без
+ * HAL_FLASH_Program (BUG-3 Шага 2.5e). В живом логе msadc_live3.log ручной REF-CHECK
+ * (клавиша '4', N = 320, 4 окна) оборвался на 4-м окне: последний отсчёт 11:57:48.637,
+ * баннер 11:57:50.498 RST=IWDG (разрыв 1.861 с), строка "REF q=0 ..." не напечатана,
+ * но запись seq=71 в журнале осталась целой (после ребута CAL seq=71 nxt=11, bad=0) —
+ * то есть сами два программирования отработали, а главный цикл завис в ожидании
+ * окончания внутри HAL: HAL_FLASH_Program() перед записью и после неё вызывает
+ * FLASH_WaitForLastOperation(FLASH_TIMEOUT_VALUE = 50000 мс, FLASH_BANK_2) с polling
+ * по FLASH_FLAG_QW_BANK2 (stm32h7xx_hal_flash.c:185-300, 1076-1102) и ничем не кормит
+ * IWDG. Порядок операции по RM0433 3.3.3 (Program): убедиться, что банк свободен; снять
+ * остатки; выставить PG и PSIZE = x32 (для 256-битного flash-слова при VDD 3.3 В);
+ * записать 8 слов 32 бита; ждать снятия BSY/QW с подкормкой IWDG; проверить SR2.
+ * prog_ms получает суммарную длительность обоих ожиданий слова (до и после записи).
+ * 0 = слово записано, 1 = ошибка или таймаут (учтено в s_stats, слот помечен
+ * erase_pending, потому что он мог остаться полузаписанным).
+ */
+static uint8_t cal_program_flashword(uint32_t addr, const uint32_t *data, uint32_t *prog_ms)
+{
+    uint32_t pre_ms = 0U;
+    uint32_t post_ms = 0U;
+    uint32_t sr;
+    uint32_t i;
+
+    if (prog_ms != NULL) {
+        *prog_ms = 0U;
+    }
+
+    if (HAL_FLASH_Unlock() != HAL_OK) {
+        s_stats.flash_errors++;
+        return 1U;
+    }
+
+    if (cal_bank2_wait_free(&pre_ms) != 0U) {
+        s_stats.flash_errors++;
+        s_stats.program_timeouts++;
+        (void)HAL_FLASH_Lock();
+        if (prog_ms != NULL) {
+            *prog_ms = pre_ms;
+        }
+        return 1U;
+    }
+    cal_bank2_clear_residual();
+
+    /* PSIZE = x32 выставляет сам модуль: HAL_FLASH_Program этого не делает */
+    SET_BIT(FLASH->CR2, FLASH_CR_PG | FLASH_VOLTAGE_RANGE_3);
+    __DSB();
+
+    for (i = 0U; i < CAL_FLASHWORD_WORDS; i++) {
+        *(__IO uint32_t *)(addr + (i * 4U)) = data[i];
+    }
+    __ISB();
+    __DSB();
+
+    if (cal_bank2_wait_free(&post_ms) != 0U) {
+        s_stats.flash_errors++;
+        s_stats.program_timeouts++;
+        s_stats.erase_pending = 1U;
+        CLEAR_BIT(FLASH->CR2, FLASH_CR_PG | FLASH_CR_PSIZE);
+        (void)HAL_FLASH_Lock();
+        if (prog_ms != NULL) {
+            *prog_ms = pre_ms + post_ms;
+        }
+        return 1U;
+    }
+
+    sr = FLASH->SR2;
+    if ((sr & CAL_SR_ERRORS) != 0U) {
+        s_stats.program_error_flags = sr;
+        s_stats.flash_errors++;
+        s_stats.erase_pending = 1U;
+        cal_bank2_clear_residual();
+        CLEAR_BIT(FLASH->CR2, FLASH_CR_PG | FLASH_CR_PSIZE);
+        (void)HAL_FLASH_Lock();
+        if (prog_ms != NULL) {
+            *prog_ms = pre_ms + post_ms;
+        }
+        return 1U;
+    }
+    if ((sr & FLASH_SR_EOP) != 0U) {
+        __HAL_FLASH_CLEAR_FLAG_BANK2(FLASH_FLAG_EOP_BANK2);
+    }
+
+    CLEAR_BIT(FLASH->CR2, FLASH_CR_PG | FLASH_CR_PSIZE);
+    (void)HAL_FLASH_Lock();
+    iwdg_refresh(); /* программирование закончено: полный остаток таймаута на дальше */
+
+    if (prog_ms != NULL) {
+        *prog_ms = pre_ms + post_ms;
+    }
+
+    return 0U;
+}
+
+/*
+ * Ожидание свободы Bank2 и выдержка CAL_READ_SETTLE_MS (BUG-3). Применяется там, где
+ * за регистраной операцией сразу следует обращение к массиву Flash того же банка:
+ * контрольное чтение после программирования и программирование после стирания.
+ * Сначала собственный polling SR2 с подкормкой IWDG (cal_bank2_wait_free), затем
+ * выдержка, за которую завершается внутреннее программирование/стирание страницы.
+ * 1 = ожидание свободы вышло за CAL_FLASH_TIMEOUT_MS.
+ */
+static uint8_t cal_bank2_settle(void)
+{
+    uint32_t waited = 0U;
+    uint32_t t0;
+    uint8_t err;
+
+    err = cal_bank2_wait_free(&waited);
+    t0 = HAL_GetTick();
+    while ((HAL_GetTick() - t0) < CAL_READ_SETTLE_MS) {
+    }
+    iwdg_refresh();
+
+    return err;
 }
 
 /*
@@ -599,8 +758,11 @@ uint8_t cal_store_save_flash(double b, double k, double sigma_z, uint32_t flags)
     cal_record_t rb;
     uint32_t seq = s_stats.last_seq + 1U;
     uint32_t addr;
+    uint32_t prog_ms;
+    uint32_t word_ms;
 
     build_record(&rec, seq, b, k, sigma_z, flags);
+    cal_trace(CAL_STG_SAVE_START);
 
     /* Стирание — только при полном или повреждённом секторе (см. шапку файла),
        своим циклом с подкормкой IWDG внутри ожидания (cal_erase_sector7). */
@@ -609,42 +771,64 @@ uint8_t cal_store_save_flash(double b, double k, double sigma_z, uint32_t flags)
 
         if (cal_erase_sector7(&erase_ms) != 0U) {
             s_stats.last_erase_ms = erase_ms;
+            cal_trace(CAL_STG_ERASE_FAIL);
             return 1U;
         }
         s_stats.last_erase_ms = erase_ms;
         s_stats.flash_erases++;
         s_stats.next_slot = 0U;
         s_stats.erase_pending = 0U;
+        cal_trace(CAL_STG_ERASE_DONE);
+        /* после стирания тоже выдержка перед первым программированием того же банка */
+        (void)cal_bank2_settle();
         /* bad_records не обнуляется: это накопительный счётчик состояния журнала */
     }
 
-    /* Слот 64 байта -> адрес кратен 32 (CAL_FLASHWORD_BYTES), два flash-слова. */
+    /* Слот 64 байта -> адрес кратен 32 (CAL_FLASHWORD_BYTES), два flash-слова.
+       Программирует собственный цикл cal_program_flashword() (BUG-3): подкормка IWDG
+       внутри ожидания окончания, PSIZE = x32, предел CAL_FLASH_TIMEOUT_MS. */
     addr = CAL_CAL_ADDR + s_stats.next_slot * CAL_RECORD_SIZE;
-    if (HAL_FLASH_Unlock() != HAL_OK) {
-        s_stats.flash_errors++;
-        return 1U;
-    }
-    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, addr, (uint32_t)&rec) != HAL_OK) {
-        HAL_FLASH_Lock();
-        s_stats.flash_errors++;
-        return 1U;
-    }
-    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, addr + CAL_FLASHWORD_BYTES,
-                          (uint32_t)((const uint8_t *)&rec + CAL_FLASHWORD_BYTES)) != HAL_OK) {
-        HAL_FLASH_Lock();
-        s_stats.flash_errors++;
-        return 1U;
-    }
-    HAL_FLASH_Lock();
+    prog_ms = 0U;
+    word_ms = 0U;
 
-    SCB_InvalidateDCache_by_Addr((void *)addr, (int32_t)CAL_RECORD_SIZE);
+    if (cal_program_flashword(addr, (const uint32_t *)&rec, &word_ms) != 0U) {
+        s_stats.last_prog_ms = word_ms;
+        cal_trace(CAL_STG_WORD1_FAIL);
+        return 1U;
+    }
+    prog_ms = word_ms;
+    cal_trace(CAL_STG_WORD1_DONE);
+
+    if (cal_program_flashword(addr + CAL_FLASHWORD_BYTES,
+                              (const uint32_t *)((const uint8_t *)&rec + CAL_FLASHWORD_BYTES),
+                              &word_ms) != 0U) {
+        s_stats.last_prog_ms = prog_ms + word_ms;
+        cal_trace(CAL_STG_WORD2_FAIL);
+        return 1U;
+    }
+    s_stats.last_prog_ms = prog_ms + word_ms;
+    cal_trace(CAL_STG_WORD2_DONE);
+
+    /* Контрольное чтение: сначала выдержка после программирования (BUG-3), затем
+       снятие строк DCache только если DCache реально включён (в текущей сборке
+       system_stm32h7xx.c кэши не включает, обращение к DCISW при выключенном кэше
+       не делается). */
+    (void)cal_bank2_settle();
+    cal_trace(CAL_STG_READ_BEGIN);
+    if ((SCB->CCR & (uint32_t)SCB_CCR_DC_Msk) != 0U) {
+        SCB_InvalidateDCache_by_Addr((void *)addr, (int32_t)CAL_RECORD_SIZE);
+    }
     __DSB();
+    cal_trace(CAL_STG_READ_GO);
     read_record(addr, &rb);
+    cal_trace(CAL_STG_READ_BACK);
     if (memcmp(&rb, &rec, CAL_RECORD_SIZE) != 0) {
         s_stats.flash_errors++;
         s_stats.erase_pending = 1U; /* слот повреждён -> следующая запись после стирания */
+        cal_trace(CAL_STG_READBACK_BAD);
         return 1U;
     }
+    cal_trace(CAL_STG_READBACK_OK);
 
     s_stats.flash_writes++;
     s_stats.next_slot++;
@@ -659,6 +843,8 @@ uint8_t cal_store_save_flash(double b, double k, double sigma_z, uint32_t flags)
 
     /* Зеркало Backup SRAM той же записью; seq журнала не двигается. */
     (void)write_bkpram(&rec);
+    cal_trace(CAL_STG_MIRROR_DONE);
+    cal_trace(CAL_STG_SAVE_DONE);
     return 0U;
 }
 

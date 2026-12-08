@@ -226,6 +226,49 @@ static void msadc_uart_write(const char *text)
     (void)HAL_UART_Transmit(&huart3, (uint8_t *)text, (uint16_t)strlen(text), 1000U);
 }
 
+/* Диагностика BUG-3 (Шаг 2.5e): отчёт обработчиков faults. Штатно векторы
+   HardFault/MemManage/BusFault/UsageFault указывают на Default_Handler (вечный цикл,
+   0x080091e4 в firmware.map), поэтому сбой на шине выглядит просто как «пропал
+   телеметрия» и заканчивается сбросом IWDG. Здесь — печатается HFSR/CFSR/MMAR/BFAR,
+   после чего цикл сохраняется (возврат кfaulting-инструкции повторил бы fault). */
+static void msadc_fault_report(const char *name)
+{
+    char line[112];
+    int len;
+
+    len = snprintf(line, sizeof(line),
+                   "FAULT %s HFSR=%lX CFSR=%lX MMAR=%lX BFAR=%lX\r\n",
+                   name, (unsigned long)SCB->HFSR, (unsigned long)SCB->CFSR,
+                   (unsigned long)SCB->MMFAR, (unsigned long)SCB->BFAR);
+    if (len >= 0) {
+        msadc_uart_write(line);
+    }
+    msadc_init_error++;
+    while (1) {
+    }
+}
+
+void HardFault_Handler(void)
+{
+    msadc_fault_report("HARD");
+}
+
+void MemManage_Handler(void)
+{
+    msadc_fault_report("MEM");
+}
+
+void BusFault_Handler(void)
+{
+    msadc_fault_report("BUS");
+}
+
+void UsageFault_Handler(void)
+{
+    msadc_fault_report("USE");
+}
+
+
 static void msadc_print_banner(void)
 {
     char line[96];
@@ -435,6 +478,21 @@ static void msadc_print_cal_restore(cal_source_t src, const cal_record_t *rec, u
     msadc_uart_write(line);
 }
 
+/* Диагностика BUG-3: этап записи журнала + снимок FLASH->SR2 + тик HAL. По последней
+   строке CAL stg= видно, на каком этапе главный цикл не вернулся к отчёту */
+static void msadc_cal_trace(uint32_t stage, uint32_t sr2, uint32_t ms)
+{
+    int len;
+
+    len = snprintf(msadc_line, sizeof(msadc_line), "CAL stg=%lu sr2=%lX t=%lums\r\n",
+                   (unsigned long)stage, (unsigned long)sr2, (unsigned long)ms);
+    if (len < 0) {
+        Error_Handler();
+        return;
+    }
+    msadc_uart_write(msadc_line);
+}
+
 static void msadc_print_calstore(void)
 {
     cal_store_stats_t cs;
@@ -444,14 +502,15 @@ static void msadc_print_calstore(void)
     cal_store_get_stats(&cs);
     len = snprintf(line, sizeof(line),
                    "CAL seq=%lu nxt=%lu src=%s bkp=%lu fer=%lu fwr=%lu ferr=%lu ber=%lu bad=%lu"
-                   " ep=%lu eto=%lu er=%lum lw=%lum\r\n",
+                   " ep=%lu eto=%lu er=%lum lw=%lum pg=%lum pto=%lu\r\n",
                    (unsigned long)cs.last_seq, (unsigned long)cs.next_slot,
                    msadc_cal_source_name(cs.source), (unsigned long)cs.bkp_writes,
                    (unsigned long)cs.flash_erases, (unsigned long)cs.flash_writes,
                    (unsigned long)cs.flash_errors, (unsigned long)cs.bkp_errors,
                    (unsigned long)cs.bad_records, (unsigned long)cs.erase_pending,
                    (unsigned long)cs.erase_timeouts, (unsigned long)cs.last_erase_ms,
-                   (unsigned long)cs.last_wait_ms);
+                   (unsigned long)cs.last_wait_ms, (unsigned long)cs.last_prog_ms,
+                   (unsigned long)cs.program_timeouts);
     if (len < 0) {
         Error_Handler();
         return;
@@ -542,9 +601,10 @@ static void msadc_clear_calibration(void)
     cal_store_get_stats(&cs);
 
     if (snprintf(msadc_line, sizeof(msadc_line),
-                 "CAL %s t=%lums er=%lums ep=%lu eto=%lu\r\n",
+                 "CAL %s t=%lums er=%lums pg=%lums ep=%lu eto=%lu\r\n",
                  (ok == 0U) ? "cleared" : "clear ERR",
                  (unsigned long)cs.last_clear_ms, (unsigned long)cs.last_erase_ms,
+                 (unsigned long)cs.last_prog_ms,
                  (unsigned long)cs.erase_pending, (unsigned long)cs.erase_timeouts) < 0) {
         Error_Handler();
         return;
@@ -722,6 +782,11 @@ int main(void)
     MX_USART3_UART_Init();
     msadc_print_banner();
 
+    /* Диагностика BUG-3: MemManage/BusFault/UsageFault вместо эскалации в HardFault,
+       чтобы BFAR/MMAR показали адрес проблемного обращения */
+    SCB->SHCSR |= SCB_SHCSR_MEMFAULTENA_Msk | SCB_SHCSR_BUSFAULTENA_Msk |
+                   SCB_SHCSR_USGFAULTENA_Msk;
+
     if (spi_comm_init() != 0UL) {
         Error_Handler();
     }
@@ -729,6 +794,7 @@ int main(void)
     decimation_init();
 
     cal_src = (cal_source_t)cal_store_init();
+    cal_store_set_trace(msadc_cal_trace);
     cal_valid = 0U;
     if (cal_store_load(&rec) != 0U && cal_store_is_valid() != 0U) {
         cal_valid = 1U;
