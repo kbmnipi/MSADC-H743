@@ -580,7 +580,7 @@ static void msadc_print_calctl(uint32_t now)
 /* Клавиатура 4x4 (Шаг 2.5b): события -> ui_key() -> команды главного цикла */
 static void msadc_start_auto_zero(void)
 {
-    if (decimation_start_auto_zero() == 0U) {
+    if (decimation_start_auto_zero(true) == 0U) {
         msadc_uart_write("AZ start\r\n");
     } else {
         msadc_uart_write("AZ busy\r\n");

@@ -25,6 +25,7 @@
 #ifndef DECIMATION_H
 #define DECIMATION_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* Поток отсчётов: 800 Гц @ ядро ПЛИС 100 МГц (400 Гц на заглушке 50 МГц). */
@@ -39,13 +40,15 @@
    последовательно с Rc = R39 = 75 кОм */
 #define DECIMATION_R17_DIVIDER (75.0 / 76.0)
 
-/* Номинал V_cal_eff: U_ион = 7.0 В (CAL_V_CAL_UV_DEFAULT)
-   -> 7 * 75 / 76 = 6.907894... В (6.9079 В) */
-#define DECIMATION_V_CAL_EFF (7.0 * DECIMATION_R17_DIVIDER)
+/* Номинал V_cal_eff: U_ион = 7.093 В (CAL_V_CAL_UV_DEFAULT)
+   -> 7.093 * 75 / 76 = 6.999671... В */
+#define DECIMATION_V_CAL_EFF (7.093 * DECIMATION_R17_DIVIDER)
 
-/* Auto-Zero: M = 80 отсчётов (кратно 80 -> точное подавление 50 и 60 Гц),
-   EMA: B += (z_k - B) / 20. Установление после замыкания DA4 обеспечивает
-   relays.c (RELAYS_SETTLE_MS >= DECIMATION_AZ_SETTLE_MS). */
+/* Auto-Zero: M = 80 отсчётов (кратно 80 -> точное подавление 50 и 60 Гц).
+   Ручной запуск (reset_ema = true) задаёт B = z_k напрямую. Фоновый запуск
+   autocal (reset_ema = false) использует EMA B += (z_k - B) / 20, кроме самого
+   первого запуска (cal_valid = 0), где B также задаётся z_k. Установление после
+   замыкания DA4 обеспечивает relays.c (RELAYS_SETTLE_MS >= DECIMATION_AZ_SETTLE_MS). */
 #define DECIMATION_AZ_M 80U
 #define DECIMATION_AZ_SETTLE_MS 100U
 #define DECIMATION_AZ_EMA_DIVISOR 20.0
@@ -97,6 +100,7 @@ typedef struct {
     uint8_t cal_valid;        /* 1 = B задана первым Auto-Zero */
     uint8_t ref_ok;           /* 1 = |k_meas| в допуске DECIMATION_REF_TOLERANCE */
     uint8_t az_active;        /* 1 = Auto-Zero выполняется */
+    uint8_t az_reset_ema;     /* 1 = активный запуск Auto-Zero: ручной, B = z_k напрямую */
     uint8_t ref_active;       /* 1 = REF-CHECK выполняется */
     uint8_t ref_quick;        /* род REF-CHECK: 1 = фоновый (N = 80, без Flash), 0 = ручной;
                                  после завершения сохраняется как род последнего завершённого */
@@ -139,8 +143,10 @@ double decimation_v_cal_eff(void);
 /* 0 = принято, 1 = отклонено (0 или > CAL_V_CAL_UV_MAX). Значение передаётся в cal_store. */
 uint8_t decimation_set_v_cal_uv(uint32_t v_cal_uv);
 
-/* 0 = запущено, 1 = занято (уже выполняется калибровка) */
-uint8_t decimation_start_auto_zero(void);
+/* 0 = запущено, 1 = занято (уже выполняется калибровка).
+   reset_ema = true: ручной Auto-Zero (меню 3 / PC13), B = z_k напрямую.
+   reset_ema = false: фоновый Auto-Zero из autocal, B обновляется EMA. */
+uint8_t decimation_start_auto_zero(bool reset_ema);
 
 /* Ручной REF-CHECK: 4 окна N = 320, принятый K -> журнал Flash + зеркало Backup SRAM.
    0 = запущено, 1 = занято или базовая линия ещё не задана (нужен Auto-Zero). */

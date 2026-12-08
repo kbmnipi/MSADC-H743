@@ -9,7 +9,8 @@
  *   C_avg_N = sum_n / N                       (sum_n — точная int64 сумма C[k])
  *   U_out   = (C_avg_N - B) * K               (B — базовая линия, K — В/код)
  *   M = 80                                    (Auto-Zero: 100 мс @ 800 Гц, давит 50 и 60 Гц)
- *   B += (z_k - B) / 20                       (EMA; первый запуск задаёт B = z_0)
+ *   B = z_k                                   (ручной Auto-Zero: reset_ema = true)
+ *   B += (z_k - B) / 20                       (фоновый autocal; первый запуск задаёт B = z_0)
  *   W = N / FORS_RATE                         (FORS_RATE = DECIMATION_FORS_RATE_HZ = 800)
  *   sigma_z = sqrt(var(z_k)),  K = V_cal_eff / (C_avg_ref - B)
  *   V_cal_eff = (v_cal_uv * 1e-6) * (75.0 / 76.0)   (R17 = 1.0000 кОм Vishay Z201T,
@@ -72,6 +73,7 @@ typedef struct {
     uint8_t cal_valid;
     uint8_t ref_ok;
     uint8_t az_active;
+    uint8_t az_reset_ema;     /* текущий Auto-Zero: ручной / прямой B = z_k */
     uint8_t ref_active;
     uint8_t ref_quick;
     uint16_t ref_target;        /* окон REF-CHECK до завершения (1 или 4) */
@@ -155,6 +157,7 @@ static void abort_calibration(const char *reason)
         /* ref_quick не трогается: он описывает род последнего ЗАВЕРШЁННОГО REF-CHECK */
     }
     s_state.az_active = 0U;
+    s_state.az_reset_ema = 0U;
     s_state.errors++;
     s_state.break_aborts++;
     resume_measure();
@@ -226,7 +229,7 @@ static void finish_ref_check(void)
     resume_measure();
 }
 
-/* z_k и СКО по M отсчётам; базовая линия — EMA (первый запуск задаёт B = z_0). */
+/* z_k и СКО по M отсчётам; ручной запуск задаёт B = z_k напрямую, фоновый — EMA. */
 static void finish_auto_zero(void)
 {
     double z = (double)s_state.az_sum / (double)DECIMATION_AZ_M;
@@ -236,7 +239,7 @@ static void finish_auto_zero(void)
 
     s_state.sigma_z = (var > 0.0) ? sqrt(var) : 0.0;
 
-    if (s_state.cal_valid == 0U) {
+    if ((s_state.az_reset_ema != 0U) || (s_state.cal_valid == 0U)) {
         s_state.b = z;
         s_state.cal_valid = 1U;
     } else {
@@ -246,6 +249,7 @@ static void finish_auto_zero(void)
     s_state.z_last = z;
     s_state.az_count++;
     s_state.az_active = 0U;
+    s_state.az_reset_ema = 0U;
 
     /* зеркало Backup SRAM: быстрое сохранение {B, K, sigma_z, v_cal_uv} после Auto-Zero */
     (void)cal_store_save_bkpram(s_state.b, s_state.k, s_state.sigma_z, cal_flags());
@@ -292,6 +296,7 @@ void decimation_init(void)
     s_state.cal_valid = 0U;
     s_state.ref_ok = 0U;
     s_state.az_active = 0U;
+    s_state.az_reset_ema = 0U;
     s_state.ref_active = 0U;
     s_state.ref_quick = 0U;
     s_state.ref_target = DECIMATION_REF_WINDOWS;
@@ -377,6 +382,7 @@ void decimation_reset_calibration(void)
     s_state.sigma_z = 0.0;
     s_state.cal_valid = 0U;
     s_state.ref_ok = 0U;
+    s_state.az_reset_ema = 0U;
     reset_accum();
 }
 
@@ -400,7 +406,7 @@ uint8_t decimation_set_v_cal_uv(uint32_t v_cal_uv)
     return 0U;
 }
 
-uint8_t decimation_start_auto_zero(void)
+uint8_t decimation_start_auto_zero(bool reset_ema)
 {
     if (s_state.az_active != 0U || s_state.ref_active != 0U) {
         s_state.errors++;
@@ -408,6 +414,7 @@ uint8_t decimation_start_auto_zero(void)
     }
 
     s_state.az_active = 1U;
+    s_state.az_reset_ema = reset_ema ? 1U : 0U;
     /* DA3 off -> DA4 on: переход (>= 15 мс разомкнуто) и установление (>= 100 мс)
        обеспечивает relays.c, отсчёты переходного процесса отбрасываются */
     enter_break(RELAYS_ZERO);
@@ -553,6 +560,7 @@ void decimation_get_status(decimation_status_t *out)
     out->cal_valid = s_state.cal_valid;
     out->ref_ok = s_state.ref_ok;
     out->az_active = s_state.az_active;
+    out->az_reset_ema = s_state.az_reset_ema;
     out->ref_active = s_state.ref_active;
     out->ref_quick = s_state.ref_quick;
     out->relay_mode = (uint8_t)relays_requested();

@@ -110,7 +110,7 @@ uint8_t autocal_run(uint32_t now)
     }
 
     if ((int32_t)(now - s_ac.az_due) >= 0) {
-        if (decimation_start_auto_zero() == 0U) {
+        if (decimation_start_auto_zero(false) == 0U) {
             s_ac.az_triggers++;
             s_ac.az_due = now + AUTOCAL_PERIOD_MS;
             return 1U;
